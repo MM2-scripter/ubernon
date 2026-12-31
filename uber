@@ -1,0 +1,2763 @@
+-- [[ 🚗 AUTO DRIVE v6.2 - PhoneController مباشر + انتظار حقيقي بدون رجوع + تجاوز مقفول بدون تكرار 🚗 ]] --
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local CS = game:GetService("CollectionService")
+local GuiService = game:GetService("GuiService")
+local LP = Players.LocalPlayer
+
+pcall(function()
+    for _, r in ipairs({ LP:FindFirstChildOfClass("PlayerGui"), game:GetService("CoreGui"), gethui and gethui() }) do
+        if r and r:FindFirstChild("TaxiAutoDrive_UI") then r.TaxiAutoDrive_UI:Destroy() end
+    end
+end)
+
+local SPEEDS = {
+    {
+        id = "natural",
+        name = "طبيعي",
+        adaptive = true,
+        straight = 82,
+        downhill = 52,
+        turn = 20,
+        passCap = 58,
+        brakeDecel = 14.5,
+        accelDiv = 13,
+        fullSend = false,
+        color = Color3.fromRGB(32, 178, 150),
+    },
+    {
+        id = "calm",
+        name = "هادئ",
+        straight = 55,
+        downhill = 42,
+        turn = 17,
+        passCap = 44,
+        brakeDecel = 15.0,
+        accelDiv = 16,
+        fullSend = false,
+        color = Color3.fromRGB(40, 165, 115),
+    },
+    {
+        id = "med",
+        name = "متوسط",
+        straight = 80,
+        downhill = 56,
+        turn = 21,
+        passCap = 56,
+        brakeDecel = 14.2,
+        accelDiv = 13,
+        fullSend = false,
+        color = Color3.fromRGB(45, 125, 215),
+    },
+    {
+        id = "fast",
+        name = "سريع",
+        straight = 115,
+        downhill = 78,
+        turn = 26,
+        passCap = 70,
+        brakeDecel = 13.2,
+        accelDiv = 10,
+        fullSend = false,
+        color = Color3.fromRGB(215, 125, 35),
+    },
+    {
+        id = "max",
+        name = "أقصى",
+        straight = 260,
+        downhill = 200,
+        turn = 34,
+        passCap = 88,
+        brakeDecel = 13.5,
+        accelDiv = 6,
+        fullSend = true,
+        color = Color3.fromRGB(215, 45, 85),
+    },
+}
+
+local PRICE_OPTS = {
+    { id = "cheapest",  label = "أرخص" },
+    { id = "medium",    label = "متوسط" },
+    { id = "expensive", label = "غالي" },
+    { id = "random",    label = "عشوائي" },
+    { id = "best",      label = "الأفضل" },
+}
+
+local PLACE_OPTS = {
+    { id = "nearest",  label = "الأقرب" },
+    { id = "medium",   label = "متوسط" },
+    { id = "farthest", label = "الأبعد" },
+    { id = "any",      label = "الكل" },
+}
+
+local CFG = {
+    TrafficRange = 235,
+    StopGap      = 12.0,
+    CarHalfLen   = 7.8,
+}
+
+local App = {
+    Run = true,
+    Driving = false,
+    Minimized = false,
+    SpeedIdx = 1,            -- الافتراضي: طبيعي
+    TrafficMode = "wait",    -- "wait" (انتظار) | "pass" (تجاوز)
+    -- قبول الطلبات التلقائي
+    AutoAccept = false,
+    PriceIdx = 5,            -- الافتراضي: الأفضل
+    PlaceIdx = 1,            -- الافتراضي: الأقرب
+    LastFilterTouched = "price",
+    OpenMenu = nil,          -- "price" | "place" | nil
+    LastAcceptTry = 0,
+    LastOpenPhoneTry = 0,
+    OpenAttempts = 0,
+    AcceptAttempts = 0,
+    AutoStatusText = nil,
+    IdleSince = 0,
+    DispatchFeed = nil,
+    LivePhoneCtrl = nil,
+    -- الحالة الداخلية للقيادة
+    Conns = {},
+    Input = { throttle = 0, brake = 0, steer = 0 },
+    SmoothSteer = 0,
+    DCModule = nil,
+    Traffic = {},
+    Peds = {},
+    Signals = {},
+    -- الوضع الطبيعي التكيّفي
+    NaturalCap = 72,
+    NaturalLabel = "متوسط",
+    -- حفظ وقفل مسار اللفات (Anti-Reroute)
+    TurnSnap = nil,
+    TurnLock = nil,
+    -- حالة التجاوز (3 مراحل مقفولة بدون تكرار)
+    PassSide = 0,
+    PassShift = 0,
+    PassTarget = nil,
+    PassStage = nil,         -- "pullout" | "passing" | nil
+    PassStartTime = 0,
+    PassPullOutStart = 0,
+    PassCommitUntil = 0,
+    PassFastTimer = 0,
+    PassPendingMdl = nil,
+    PassPendingSide = 0,
+    PassPendingSince = 0,
+    PassBlacklist = {},      -- [mdl] = expireTime (يمنع تكرار الرجوع/التجاوز لنفس العربية)
+    PassCooldownUntil = 0,
+    CurLatOffset = 0,
+    -- حالة الرجوع القصير
+    RevActive = false,
+    RevStartTime = 0,
+    RevStartPos = Vector3.zero,
+    RevStartFwd = Vector3.new(0, 0, -1),
+    RevTargetDist = 6.0,
+    RevSteer = 0,
+    RevKind = nil,
+    RevKickUntil = 0,
+    RevKicked = false,
+    RevSettleUntil = 0,
+    RevLaunchSteer = 0,
+    RevCooldown = 0,
+    -- عدادات التعليق والخبطات
+    StuckTimer = 0,
+    ContactTimer = 0,
+    PrevVelXZ = Vector3.zero,
+    PrevSpeed = 0,
+}
+
+local function xz(v) return Vector3.new(v.X, 0, v.Z) end
+
+-- 1) ربط قنوات DriveControls:read() + مرجع DispatchFeed
+local function setupHooks()
+    pcall(function()
+        local ps = LP:FindFirstChild("PlayerScripts")
+        if not ps then return end
+
+        local dcMod = ps:FindFirstChild("DriveControls", true)
+        if dcMod and dcMod:IsA("ModuleScript") then
+            local ok, dc = pcall(require, dcMod)
+            if ok and type(dc) == "table" and type(dc.read) == "function" then
+                App.DCModule = dc
+                if not _G.__TAXI_ORIG_DC_READ then
+                    _G.__TAXI_ORIG_DC_READ = dc.read
+                end
+                local origRead = _G.__TAXI_ORIG_DC_READ
+                dc.read = function(self, ...)
+                    local r1, r2, r3, r4 = origRead(self, ...)
+                    if App.Run and App.Driving then
+                        return App.Input.throttle, App.Input.brake, App.Input.steer, r4
+                    end
+                    return r1, r2, r3, r4
+                end
+            end
+        end
+
+        local dfMod = ps:FindFirstChild("DispatchFeed", true)
+        if dfMod and dfMod:IsA("ModuleScript") then
+            local okD, df = pcall(require, dfMod)
+            if okD and type(df) == "table" then
+                App.DispatchFeed = df
+            end
+        end
+    end)
+end
+
+local function clearPass(cooldownSec, blacklistSec)
+    if blacklistSec and blacklistSec > 0 and App.PassTarget then
+        App.PassBlacklist[App.PassTarget] = os.clock() + blacklistSec
+    end
+    App.PassSide = 0
+    App.PassShift = 0
+    App.PassTarget = nil
+    App.PassStage = nil
+    App.PassStartTime = 0
+    App.PassPullOutStart = 0
+    App.PassCommitUntil = 0
+    App.PassFastTimer = 0
+    App.PassPendingMdl = nil
+    App.PassPendingSide = 0
+    App.PassPendingSince = 0
+    if cooldownSec and cooldownSec > 0 then
+        App.PassCooldownUntil = math.max(App.PassCooldownUntil, os.clock() + cooldownSec)
+    end
+end
+
+local function clearTurnMemory()
+    App.TurnSnap = nil
+    App.TurnLock = nil
+end
+
+local function stopReverse()
+    App.RevActive = false
+    App.RevKind = nil
+    App.RevKickUntil = 0
+    App.RevKicked = false
+end
+
+local function resetControls()
+    App.Input.throttle = 0
+    App.Input.brake = 0
+    App.Input.steer = 0
+    App.SmoothSteer = 0
+    App.CurLatOffset = 0
+    App.RevSettleUntil = 0
+    App.RevLaunchSteer = 0
+    App.StuckTimer = 0
+    App.ContactTimer = 0
+    App.PassBlacklist = {}
+    stopReverse()
+    clearPass(0, 0)
+    clearTurnMemory()
+end
+
+local function applyControls(throttle, brake, steer, dt)
+    local alpha = math.clamp((dt or 0.016) * 11, 0, 1)
+    App.SmoothSteer = App.SmoothSteer + (math.clamp(steer, -1, 1) - App.SmoothSteer) * alpha
+    App.Input.throttle = math.clamp(throttle, 0, 1)
+    App.Input.brake = math.clamp(brake, 0, 1)
+    App.Input.steer = App.SmoothSteer
+end
+
+-- 2) رادار تتبع العربيات + المشاة (CoastWalker) + إشارات المرور (SouthBeachSignal)
+local function getEntryPos(entry, mdl)
+    if entry.ref and entry.ref.Parent then
+        return entry.ref.Position
+    end
+    local ok, pv = pcall(function() return mdl:GetPivot().Position end)
+    return ok and pv or entry.pos
+end
+
+local function registerTrafficModel(mdl)
+    if not mdl or not mdl:IsA("Model") or App.Traffic[mdl] then return end
+    if Players:GetPlayerFromCharacter(mdl) then return end
+    if CS:HasTag(mdl, "CoastWalker") or string.lower(mdl.Name) == "pedestrian" then return end
+
+    local halfLen, halfWid = 7.5, 3.5
+    local centerPos = nil
+    local okBB, cf, sz = pcall(function() return mdl:GetBoundingBox() end)
+    if okBB and sz then
+        local mx = math.max(sz.X, sz.Z)
+        local mn = math.min(sz.X, sz.Z)
+        if mx > 55 or mx < 3.5 then return end
+        halfLen = math.clamp(mx * 0.5, 2.5, 18)
+        halfWid = math.clamp(mn * 0.5, 1.8, 6.0)
+        centerPos = cf.Position
+    end
+
+    local ref = nil
+    local rig = mdl:FindFirstChild("DriveRig")
+    if rig and rig:FindFirstChild("Chassis") then
+        ref = rig.Chassis
+    elseif centerPos then
+        local bestDist = math.huge
+        for _, d in ipairs(mdl:GetDescendants()) do
+            if d:IsA("BasePart") and d.Size.Magnitude > 1.2 and d.Size.Magnitude < 45 then
+                local dist = (d.Position - centerPos).Magnitude
+                if dist < bestDist then
+                    bestDist = dist
+                    ref = d
+                end
+            end
+        end
+    end
+    if not ref then ref = mdl.PrimaryPart end
+
+    local startPos = (ref and ref.Position) or centerPos
+    if not startPos then return end
+
+    App.Traffic[mdl] = {
+        ref = ref,
+        pos = startPos,
+        vel = Vector3.zero,
+        halfLen = halfLen,
+        halfWid = halfWid,
+    }
+end
+
+local function registerPedModel(mdl)
+    if not mdl or not mdl:IsA("Model") or App.Peds[mdl] then return end
+    local ref = mdl:FindFirstChild("Contact") or mdl:FindFirstChild("Face") or mdl.PrimaryPart
+    local pos = ref and ref.Position
+    if not pos then
+        local ok, cf = pcall(function() return mdl:GetPivot() end)
+        pos = ok and cf.Position or nil
+    end
+    if not pos then return end
+    App.Peds[mdl] = { ref = ref, pos = pos, vel = Vector3.zero }
+end
+
+local function registerSignalModel(mdl)
+    if not mdl or App.Signals[mdl] then return end
+    local red = mdl:FindFirstChild("Red", true)
+    local amber = mdl:FindFirstChild("Amber", true)
+    local green = mdl:FindFirstChild("Green", true)
+    local back = mdl:FindFirstChild("Backplate", true)
+    if not (red and red:IsA("BasePart")) then return end
+
+    local frontDir = Vector3.new(0, 0, -1)
+    if back and back:IsA("BasePart") then
+        local d = xz(red.Position - back.Position)
+        if d.Magnitude > 0.05 then
+            frontDir = d.Unit
+        end
+    else
+        local ok, cf = pcall(function() return mdl:GetPivot() end)
+        if ok and cf then
+            local d = xz(cf.LookVector)
+            if d.Magnitude > 0.05 then frontDir = d.Unit end
+        end
+    end
+
+    App.Signals[mdl] = {
+        red = red,
+        amber = (amber and amber:IsA("BasePart")) and amber or nil,
+        green = (green and green:IsA("BasePart")) and green or nil,
+        pos = red.Position,
+        frontDir = frontDir,
+    }
+end
+
+local function watchStreetLife(folder)
+    if not folder then return end
+    local function scanChild(ch)
+        if ch:IsA("Model") then
+            if CS:HasTag(ch, "CoastWalker") or string.lower(ch.Name) == "pedestrian" then
+                registerPedModel(ch)
+            else
+                registerTrafficModel(ch)
+            end
+        elseif ch:IsA("Folder") then
+            for _, sub in ipairs(ch:GetChildren()) do
+                if sub:IsA("Model") then scanChild(sub) end
+            end
+            table.insert(App.Conns, ch.ChildAdded:Connect(function(sub)
+                if App.Run and sub:IsA("Model") then
+                    task.delay(0.15, function()
+                        if App.Run and sub.Parent then scanChild(sub) end
+                    end)
+                end
+            end))
+        end
+    end
+
+    for _, ch in ipairs(folder:GetChildren()) do scanChild(ch) end
+    table.insert(App.Conns, folder.ChildAdded:Connect(function(ch)
+        if not App.Run then return end
+        task.delay(0.15, function()
+            if App.Run and ch.Parent then scanChild(ch) end
+        end)
+    end))
+end
+
+local function initWorldTrackers()
+    local sl = workspace:FindFirstChild("Street life")
+    if sl then watchStreetLife(sl) end
+
+    for _, ch in ipairs(workspace:GetChildren()) do
+        if ch:IsA("Model") and ch:FindFirstChild("DriveRig") then
+            registerTrafficModel(ch)
+        end
+    end
+
+    for _, ped in ipairs(CS:GetTagged("CoastWalker")) do registerPedModel(ped) end
+    table.insert(App.Conns, CS:GetInstanceAddedSignal("CoastWalker"):Connect(function(ped)
+        if App.Run then
+            task.delay(0.1, function() if App.Run and ped.Parent then registerPedModel(ped) end end)
+        end
+    end))
+    table.insert(App.Conns, CS:GetInstanceRemovedSignal("CoastWalker"):Connect(function(ped)
+        App.Peds[ped] = nil
+    end))
+
+    for _, sig in ipairs(CS:GetTagged("SouthBeachSignal")) do registerSignalModel(sig) end
+    table.insert(App.Conns, CS:GetInstanceAddedSignal("SouthBeachSignal"):Connect(function(sig)
+        if App.Run then
+            task.delay(0.15, function() if App.Run and sig.Parent then registerSignalModel(sig) end end)
+        end
+    end))
+    table.insert(App.Conns, CS:GetInstanceRemovedSignal("SouthBeachSignal"):Connect(function(sig)
+        App.Signals[sig] = nil
+    end))
+
+    table.insert(App.Conns, workspace.ChildAdded:Connect(function(ch)
+        if not App.Run then return end
+        if ch.Name == "Street life" then
+            watchStreetLife(ch)
+        elseif ch:IsA("Model") then
+            task.delay(0.25, function()
+                if App.Run and ch.Parent and ch:FindFirstChild("DriveRig") then
+                    registerTrafficModel(ch)
+                end
+            end)
+        end
+    end))
+
+    table.insert(App.Conns, workspace.DescendantRemoving:Connect(function(d)
+        if App.Traffic[d] then
+            if App.PassTarget == d then clearPass(0.4, 0) end
+            App.PassBlacklist[d] = nil
+            App.Traffic[d] = nil
+        end
+        if App.Peds[d] then App.Peds[d] = nil end
+        if App.Signals[d] then App.Signals[d] = nil end
+    end))
+end
+
+-- 3) بيانات سيارتنا الحقيقية
+local function getCarState()
+    local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+    local seat = hum and hum.SeatPart
+    if not seat then return nil end
+    local car = seat:FindFirstAncestorOfClass("Model")
+    local rig = car and car:FindFirstChild("DriveRig")
+    local chassis = (rig and rig:FindFirstChild("Chassis")) or seat
+    if not chassis or not chassis:IsA("BasePart") then return nil end
+
+    local fl = rig and rig:FindFirstChild("Front left")
+    local rl = rig and rig:FindFirstChild("Rear left")
+    local fr = rig and rig:FindFirstChild("Front right")
+    local rr = rig and rig:FindFirstChild("Rear right")
+
+    local fwdRaw
+    if fl and rl and fr and rr then
+        fwdRaw = (fl.Position - rl.Position) + (fr.Position - rr.Position)
+    elseif fl and rl then
+        fwdRaw = fl.Position - rl.Position
+    else
+        fwdRaw = -chassis.CFrame.RightVector
+    end
+
+    local fwdUnit3 = fwdRaw.Magnitude > 1e-3 and fwdRaw.Unit or Vector3.new(0, 0, -1)
+    local pitch = fwdUnit3.Y
+
+    local fwd = Vector3.new(fwdRaw.X, 0, fwdRaw.Z)
+    if fwd.Magnitude < 1e-3 then fwd = Vector3.new(0, 0, -1) else fwd = fwd.Unit end
+    local right = Vector3.new(-fwd.Z, 0, fwd.X)
+
+    local vel = chassis.AssemblyLinearVelocity
+    local hVel = Vector3.new(vel.X, 0, vel.Z)
+    local fwdSpeed = hVel:Dot(fwd)
+    local yawRateRight = -chassis.AssemblyAngularVelocity.Y
+
+    return {
+        car = car,
+        chassis = chassis,
+        pos = chassis.Position,
+        fwd = fwd,
+        right = right,
+        pitch = pitch,
+        hVel = hVel,
+        speed = fwdSpeed,
+        absSpeed = hVel.Magnitude,
+        yawRateRight = yawRateRight,
+        gear = tostring(car and car:GetAttribute("Gear") or ""),
+        rideLocked = car and (car:GetAttribute("RideLocked") == true),
+        trafficHold = car and (car:GetAttribute("TrafficHold") == true or car:GetAttribute("PedestrianHold") == true),
+    }
+end
+
+-- 4) تحديث مواقع وسرعات العربيات والمشاة + فحص الإشارات وعرض الطريق والعوائق الثابتة
+local function updateTrafficAndPeds(st, dt)
+    local invDt = (dt and dt > 0.002) and (1 / dt) or 60
+    for mdl, entry in pairs(App.Traffic) do
+        if not mdl or not mdl.Parent then
+            if App.PassTarget == mdl then clearPass(0.3, 0) end
+            App.Traffic[mdl] = nil
+        elseif mdl ~= st.car then
+            local curPos = getEntryPos(entry, mdl)
+            local rawVel = (curPos - entry.pos) * invDt
+            if rawVel.Magnitude < 220 then
+                entry.vel = entry.vel:Lerp(rawVel, 0.30)
+            else
+                entry.vel = Vector3.zero
+            end
+            entry.pos = curPos
+        end
+    end
+
+    for mdl, ped in pairs(App.Peds) do
+        if not mdl or not mdl.Parent then
+            App.Peds[mdl] = nil
+        else
+            local curPos = getEntryPos(ped, mdl)
+            local rawVel = (curPos - ped.pos) * invDt
+            if rawVel.Magnitude < 40 then
+                ped.vel = ped.vel:Lerp(rawVel, 0.30)
+            else
+                ped.vel = Vector3.zero
+            end
+            ped.pos = curPos
+        end
+    end
+end
+
+local function distPointToSegmentXZ(p, a, b)
+    local ab = xz(b - a)
+    local lenSq = ab.X * ab.X + ab.Z * ab.Z
+    if lenSq < 1e-4 then
+        return (xz(p - a)).Magnitude, 0, Vector3.zero
+    end
+    local ap = xz(p - a)
+    local t = math.clamp((ap.X * ab.X + ap.Z * ab.Z) / lenSq, 0, 1)
+    local closest = xz(a) + ab * t
+    local lat = (xz(p) - closest).Magnitude
+    local len = math.sqrt(lenSq)
+    return lat, t * len, ab / len
+end
+
+local function scanRedLight(st)
+    local bestStopDist = nil
+    local lightState = nil
+    for mdl, sig in pairs(App.Signals) do
+        if mdl and mdl.Parent and sig.red and sig.red.Parent then
+            local sPos = sig.red.Position
+            if math.abs(sPos.Y - st.pos.Y) < 28 then
+                local faceDot = sig.frontDir:Dot(st.fwd)
+                if faceDot < -0.58 then
+                    local rel = xz(sPos - st.pos)
+                    local fd = rel:Dot(st.fwd)
+                    local lat = math.abs(rel:Dot(st.right))
+                    if fd > 14 and fd < 96 and lat < 27 then
+                        local isGreen = sig.green and (sig.green.Material == Enum.Material.Neon)
+                        if not isGreen then
+                            local isRed = (sig.red.Material == Enum.Material.Neon)
+                            local isAmber = sig.amber and (sig.amber.Material == Enum.Material.Neon)
+                            if isRed or (isAmber and fd > 32) then
+                                local distToLine = math.max(fd - 23.0, 0)
+                                if not bestStopDist or distToLine < bestStopDist then
+                                    bestStopDist = distToLine
+                                    lightState = isRed and "red" or "amber"
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestStopDist, lightState
+end
+
+local function scanPedestrians(st, chain, strictMode)
+    local bestGap = nil
+    local maxRange = strictMode and 62 or 34
+    local latStay = strictMode and 6.2 or 4.6
+    local latCross = strictMode and 8.8 or 5.8
+
+    for mdl, ped in pairs(App.Peds) do
+        if mdl and mdl.Parent then
+            if math.abs(ped.pos.Y - st.pos.Y) < 7 then
+                local relNow = xz(ped.pos - st.pos)
+                local fdNow = relNow:Dot(st.fwd)
+                if fdNow > 1.5 and fdNow < maxRange then
+                    local latNow = math.abs(relNow:Dot(st.right))
+                    local futurePos = ped.pos + xz(ped.vel) * 0.85
+                    local relFut = xz(futurePos - st.pos)
+                    local fdFut = relFut:Dot(st.fwd)
+                    local latFut = math.abs(relFut:Dot(st.right))
+
+                    local movingIn = (latFut < latNow - 0.35) and (latFut < latCross)
+                    if latNow < latStay or latFut < latStay or movingIn then
+                        local gap = math.max(math.min(fdNow, math.max(fdFut, 0)) - (CFG.CarHalfLen + 2.5), 0)
+                        if not bestGap or gap < bestGap then
+                            bestGap = gap
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestGap
+end
+
+local function scanTraffic(st, chain, activeOffset, passTarget)
+    local bestGap, bestSpd, bestMdl, bestEntry = nil, 0, nil, nil
+    local latShift = activeOffset or 0
+    local nearbyCount = 0
+
+    local function consider(gap, spd, mdl, entry)
+        if not bestGap or gap < bestGap then
+            bestGap, bestSpd, bestMdl, bestEntry = gap, spd, mdl, entry
+        end
+    end
+
+    local segs = {}
+    if chain and #chain > 0 then
+        local prevP = st.pos
+        local cum = 0
+        for i = 1, math.min(14, #chain) do
+            local nextP = chain[i].pos
+            if math.abs(latShift) > 0.2 then
+                local ld = chain[i].look.Magnitude > 0.5 and chain[i].look.Unit or st.fwd
+                local lr = Vector3.new(-ld.Z, 0, ld.X)
+                nextP = nextP + lr * latShift
+            end
+            local segLen = (xz(nextP - prevP)).Magnitude
+            if segLen > 1 then
+                table.insert(segs, { a = prevP, b = nextP, startDist = cum, y = nextP.Y })
+                cum = cum + segLen
+                prevP = nextP
+                if cum > CFG.TrafficRange then break end
+            end
+        end
+    end
+
+    for mdl, entry in pairs(App.Traffic) do
+        if mdl and mdl.Parent and mdl ~= st.car then
+            local curPos = entry.pos
+            if math.abs(curPos.Y - st.pos.Y) < 10 then
+                local rel = xz(curPos - st.pos)
+                local totalDist = rel.Magnitude
+                if totalDist > 1.8 and totalDist < CFG.TrafficRange + 20 then
+                    local fwdDist = rel:Dot(st.fwd)
+                    local latDist = math.abs(rel:Dot(st.right))
+                    if fwdDist > -10 and fwdDist < 125 and latDist < 24 then
+                        nearbyCount = nearbyCount + 1
+                    end
+
+                    local isPassingThis = (passTarget ~= nil and mdl == passTarget and App.PassSide ~= 0)
+                    if not isPassingThis then
+                        local hVel = xz(entry.vel)
+                        local corridor = math.clamp(entry.halfWid + 2.1, 3.9, 5.8)
+
+                        if fwdDist > 1.8 and fwdDist < CFG.TrafficRange and latDist < corridor then
+                            local vFwdSpd = hVel:Dot(st.fwd)
+                            if vFwdSpd > -6 or latDist < 3.5 then
+                                local gap = math.max(fwdDist - (CFG.CarHalfLen + entry.halfLen), 0)
+                                consider(gap, math.max(vFwdSpd, 0), mdl, entry)
+                            end
+                        end
+
+                        for _, seg in ipairs(segs) do
+                            if math.abs(curPos.Y - seg.y) < 9 then
+                                local lat, along, segDir = distPointToSegmentXZ(curPos, seg.a, seg.b)
+                                if lat < corridor then
+                                    local pathDist = seg.startDist + along
+                                    if pathDist > 3.5 and pathDist < CFG.TrafficRange then
+                                        local vSegSpd = hVel:Dot(segDir)
+                                        if vSegSpd > -6 or lat < 3.5 then
+                                            local gap = math.max(pathDist - (CFG.CarHalfLen + entry.halfLen), 0)
+                                            consider(gap, math.max(vSegSpd, 0), mdl, entry)
+                                        end
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return bestGap, bestSpd, bestMdl, bestEntry, nearbyCount
+end
+
+local envRayParams = RaycastParams.new()
+envRayParams.FilterType = Enum.RaycastFilterType.Exclude
+envRayParams.IgnoreWater = true
+
+local ROAD_WORDS = { "road", "asphalt", "ground", "terrain", "lane", "bridge", "ramp", "floor", "pavement", "street", "highway", "marking", "line", "stripe", "curb", "sidewalk" }
+local function isLowOrRoad(inst)
+    if inst.Size.Y < 1.6 then return true end
+    local ln = string.lower(inst.Name)
+    for _, w in ipairs(ROAD_WORDS) do
+        if string.find(ln, w, 1, true) then return true end
+    end
+    return false
+end
+
+local function refreshEnvFilter(st)
+    local filt = { st.car }
+    if LP.Character then table.insert(filt, LP.Character) end
+    if workspace.CurrentCamera then table.insert(filt, workspace.CurrentCamera) end
+    local sl = workspace:FindFirstChild("Street life")
+    if sl then table.insert(filt, sl) end
+    envRayParams.FilterDescendantsInstances = filt
+end
+
+local function isStaticWallAhead(st, distCheck)
+    refreshEnvFilter(st)
+    local len = distCheck or 10.5
+    for _, off in ipairs({ -1.8, 0, 1.8 }) do
+        local orig = st.pos + st.fwd * 6.5 + st.right * off + Vector3.new(0, 2.2, 0)
+        local r = workspace:Raycast(orig, st.fwd * len, envRayParams)
+        if r and r.Instance and r.Instance.CanCollide and r.Normal.Y < 0.45 and not isLowOrRoad(r.Instance) then
+            return true
+        end
+    end
+    return false
+end
+
+local function estimateRoadWidth(st)
+    refreshEnvFilter(st)
+    local orig = st.pos + Vector3.new(0, 2.5, 0)
+    local rL = workspace:Raycast(orig, -st.right * 34, envRayParams)
+    local rR = workspace:Raycast(orig,  st.right * 34, envRayParams)
+    local dL = (rL and rL.Instance and rL.Instance.CanCollide and rL.Normal.Y < 0.45 and not isLowOrRoad(rL.Instance)) and rL.Distance or 34
+    local dR = (rR and rR.Instance and rR.Instance.CanCollide and rR.Normal.Y < 0.45 and not isLowOrRoad(rR.Instance)) and rR.Distance or 34
+    return dL + dR
+end
+
+local function getRearClearance(st)
+    local minGap = 999
+    for mdl, entry in pairs(App.Traffic) do
+        if mdl and mdl.Parent and mdl ~= st.car then
+            if math.abs(entry.pos.Y - st.pos.Y) < 9 then
+                local rel = xz(entry.pos - st.pos)
+                local fd = rel:Dot(st.fwd)
+                local ld = math.abs(rel:Dot(st.right))
+                if fd < -2 and fd > -48 and ld < (entry.halfWid + 3.4) then
+                    local gap = math.max(-fd - (CFG.CarHalfLen + entry.halfLen), 0)
+                    if gap < minGap then minGap = gap end
+                end
+            end
+        end
+    end
+
+    refreshEnvFilter(st)
+    for _, off in ipairs({ -2.0, 0, 2.0 }) do
+        local orig = st.pos - st.fwd * 7.2 + st.right * off + Vector3.new(0, 2.4, 0)
+        local r = workspace:Raycast(orig, -st.fwd * 22, envRayParams)
+        if r and r.Instance and r.Instance.CanCollide and r.Normal.Y < 0.45 and not isLowOrRoad(r.Instance) then
+            if r.Distance < minGap then minGap = r.Distance end
+        end
+    end
+    return minGap
+end
+
+local function evaluateSideForPass(st, chain, laneOrigin, laneDir, sideSign, shiftDist, ignoreMdl, targetEntry, targetGap, targetSpd, ourPassSpd)
+    local laneRight = Vector3.new(-laneDir.Z, 0, laneDir.X)
+    local sideVec = laneRight * sideSign
+    local tHalfLen = (targetEntry and targetEntry.halfLen) or 7.5
+    local tAlong = targetEntry and xz(targetEntry.pos - laneOrigin):Dot(laneDir) or ((targetGap or 18) + CFG.CarHalfLen + tHalfLen)
+    local tSpd = math.max(targetSpd or 0, 0)
+    local passSpd = math.max(ourPassSpd or 46, tSpd + 18, 28)
+    local relPassSpd = math.max(passSpd - tSpd, 15)
+
+    local passDist = math.max(tAlong + tHalfLen + CFG.CarHalfLen + 20, 34)
+    local passTime = math.clamp(passDist / relPassSpd, 1.8, 4.8)
+
+    local shiftedSegs = {}
+    if chain and #chain > 0 then
+        local prevP = laneOrigin + sideVec * shiftDist
+        local cum = 0
+        for i = 1, math.min(14, #chain) do
+            local ld = chain[i].look.Magnitude > 0.5 and chain[i].look.Unit or laneDir
+            local lr = Vector3.new(-ld.Z, 0, ld.X)
+            local nextP = chain[i].pos + lr * (sideSign * shiftDist)
+            local segLen = (xz(nextP - prevP)).Magnitude
+            if segLen > 1.5 then
+                table.insert(shiftedSegs, { a = prevP, b = nextP, startDist = cum, y = nextP.Y })
+                cum = cum + segLen
+                prevP = nextP
+                if cum > 225 then break end
+            end
+        end
+    end
+
+    local closestHazard = 260
+    local sameDirBonus = 0
+    local oncomingPenalty = 0
+
+    for mdl, entry in pairs(App.Traffic) do
+        if mdl and mdl.Parent and mdl ~= st.car and mdl ~= ignoreMdl then
+            if math.abs(entry.pos.Y - st.pos.Y) < 9.5 then
+                local rel = xz(entry.pos - laneOrigin)
+                local fd = rel:Dot(laneDir)
+                local sd = rel:Dot(laneRight) * sideSign
+                local hVel = xz(entry.vel)
+                local vAlong = hVel:Dot(laneDir)
+                local vSide = hVel:Dot(laneRight) * sideSign
+                local sdFuture = sd + vSide * 1.0
+
+                local inSweepBand = (sd > 1.5 and sd < (shiftDist + entry.halfWid + 4.4))
+                    or (sdFuture > 1.5 and sdFuture < (shiftDist + entry.halfWid + 4.2))
+                local inTargetLane = math.abs(sd - shiftDist) < (entry.halfWid + 3.8)
+                    or math.abs(sdFuture - shiftDist) < (entry.halfWid + 3.6)
+
+                if inSweepBand or inTargetLane then
+                    if vAlong > 4 then
+                        sameDirBonus = math.max(sameDirBonus, 35)
+                    elseif vAlong < -3 then
+                        oncomingPenalty = oncomingPenalty + 75
+                    end
+
+                    if fd > (tAlong - tHalfLen - 16) and fd < (tAlong + tHalfLen + 28) then
+                        return nil
+                    end
+
+                    local rearClose = math.max(vAlong - math.max(st.speed, 0), 0)
+                    local blindRear = CFG.CarHalfLen + entry.halfLen + 14 + rearClose * 2.2
+                    if fd > -blindRear and fd < (CFG.CarHalfLen + entry.halfLen + 14) then
+                        return nil
+                    end
+
+                    if vAlong < -2.0 then
+                        local closingSpd = passSpd + math.abs(vAlong)
+                        local needOncoming = math.clamp(closingSpd * (passTime + 1.65), 115, 240)
+                        if fd > -12 and fd < needOncoming then
+                            return nil
+                        end
+                    else
+                        local ourEndDist = passDist + tSpd * math.min(passTime, 2.2) * 0.4
+                        local otherEndDist = fd + vAlong * passTime
+                        if fd > -10 and (fd < passDist + 16 or otherEndDist < ourEndDist + 14) then
+                            return nil
+                        end
+                    end
+
+                    if fd > 0 and fd < closestHazard then
+                        closestHazard = fd
+                    end
+                end
+
+                for _, seg in ipairs(shiftedSegs) do
+                    if math.abs(entry.pos.Y - seg.y) < 9.5 then
+                        local lat, along, segDir = distPointToSegmentXZ(entry.pos, seg.a, seg.b)
+                        if lat < (entry.halfWid + 3.6) then
+                            local pathDist = seg.startDist + along
+                            local vSeg = hVel:Dot(segDir)
+                            if vSeg < -2.0 then
+                                local needCurve = math.clamp((passSpd + math.abs(vSeg)) * (passTime + 1.55), 110, 230)
+                                if pathDist > 0 and pathDist < needCurve then
+                                    return nil
+                                end
+                            elseif pathDist > 0 and pathDist < (passDist + 16) then
+                                return nil
+                            end
+                            if pathDist > 0 and pathDist < closestHazard then
+                                closestHazard = pathDist
+                            end
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    refreshEnvFilter(st)
+    local startSide = st.pos + Vector3.new(0, 2.3, 0) + st.fwd * 1.5
+    local rSide = workspace:Raycast(startSide, sideVec * (shiftDist + 3.0), envRayParams)
+    if rSide and rSide.Instance and rSide.Instance.CanCollide and rSide.Normal.Y < 0.45 and not isLowOrRoad(rSide.Instance) then
+        return nil
+    end
+
+    local diagDir = (laneDir * 0.72 + sideVec * 0.69).Unit
+    local rDiag = workspace:Raycast(startSide, diagDir * (shiftDist + 12), envRayParams)
+    if rDiag and rDiag.Instance and rDiag.Instance.CanCollide and rDiag.Normal.Y < 0.45 and not isLowOrRoad(rDiag.Instance) then
+        return nil
+    end
+
+    local fwdStart = st.pos + sideVec * shiftDist + Vector3.new(0, 2.3, 0)
+    local rFwd = workspace:Raycast(fwdStart, laneDir * math.min(passDist + 12, 55), envRayParams)
+    if rFwd and rFwd.Instance and rFwd.Instance.CanCollide and rFwd.Normal.Y < 0.45 and not isLowOrRoad(rFwd.Instance) then
+        return nil
+    end
+
+    return closestHazard + sameDirBonus - oncomingPenalty
+end
+
+local function pickOpenSide(st, chain, laneOrigin, laneDir, entry, targetGap, targetSpd, ourPassSpd, ignoreMdl)
+    local needShift = math.clamp((entry and entry.halfWid or 3.5) + 4.3, 7.4, 8.8)
+    local scoreL = evaluateSideForPass(st, chain, laneOrigin, laneDir, -1, needShift, ignoreMdl, entry, targetGap, targetSpd, ourPassSpd)
+    local scoreR = evaluateSideForPass(st, chain, laneOrigin, laneDir, 1, needShift, ignoreMdl, entry, targetGap, targetSpd, ourPassSpd)
+
+    if scoreL and scoreR then
+        return (scoreL >= scoreR) and -1 or 1, needShift
+    elseif scoreL then
+        return -1, needShift
+    elseif scoreR then
+        return 1, needShift
+    end
+    return 0, needShift
+end
+
+local function isPassingLaneImminentDanger(st, laneOrigin, laneDir, sideSign, shiftDist, ignoreMdl, ourPassSpd)
+    local laneRight = Vector3.new(-laneDir.Z, 0, laneDir.X)
+    for mdl, entry in pairs(App.Traffic) do
+        if mdl and mdl.Parent and mdl ~= st.car and mdl ~= ignoreMdl then
+            if math.abs(entry.pos.Y - st.pos.Y) < 9.5 then
+                local rel = xz(entry.pos - laneOrigin)
+                local fd = rel:Dot(laneDir)
+                local sd = rel:Dot(laneRight) * sideSign
+                if sd > 1.8 and sd < (shiftDist + entry.halfWid + 3.6) then
+                    local vAlong = xz(entry.vel):Dot(laneDir)
+                    if vAlong < -2.5 then
+                        local closing = math.max(ourPassSpd, st.speed, 28) + math.abs(vAlong)
+                        if fd > -2 and fd < math.clamp(closing * 2.1, 75, 175) then
+                            return true
+                        end
+                    elseif fd > 2 and fd < 28 and vAlong < (st.speed - 8) then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function hasCarBesideUs(st, ignoreMdl)
+    for mdl, entry in pairs(App.Traffic) do
+        if mdl and mdl.Parent and mdl ~= st.car and mdl ~= ignoreMdl then
+            if math.abs(entry.pos.Y - st.pos.Y) < 8 then
+                local rel = xz(entry.pos - st.pos)
+                local fd = rel:Dot(st.fwd)
+                local ld = math.abs(rel:Dot(st.right))
+                if fd > -14 and fd < 14 and ld < (entry.halfWid + 5.4) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function isReturnLaneClear(st, laneOrigin, laneDir, ignoreMdl)
+    local laneRight = Vector3.new(-laneDir.Z, 0, laneDir.X)
+    for mdl, entry in pairs(App.Traffic) do
+        if mdl and mdl.Parent and mdl ~= st.car and mdl ~= ignoreMdl then
+            if math.abs(entry.pos.Y - st.pos.Y) < 8.5 then
+                local rel = xz(entry.pos - laneOrigin)
+                local fd = rel:Dot(laneDir)
+                local ld = math.abs(rel:Dot(laneRight))
+                if ld < (entry.halfWid + 3.5) and fd > -(CFG.CarHalfLen + entry.halfLen + 10) and fd < (CFG.CarHalfLen + entry.halfLen + 12) then
+                    return false
+                end
+            end
+        end
+    end
+    return true
+end
+
+local function findTouchingCar(st)
+    local closestMdl, closestEntry, closestDist, closestSide = nil, nil, math.huge, 0
+    for mdl, entry in pairs(App.Traffic) do
+        if mdl and mdl.Parent and mdl ~= st.car then
+            if math.abs(entry.pos.Y - st.pos.Y) < 7 then
+                local rel = xz(entry.pos - st.pos)
+                local fd = rel:Dot(st.fwd)
+                local rd = rel:Dot(st.right)
+                local ld = math.abs(rd)
+                local lenBound = CFG.CarHalfLen + entry.halfLen + 1.4
+                local widBound = entry.halfWid + 2.5
+                if fd > -lenBound * 0.65 and fd < lenBound and ld < widBound then
+                    local d = rel.Magnitude
+                    if d < closestDist then
+                        closestDist = d
+                        closestMdl = mdl
+                        closestEntry = entry
+                        closestSide = (rd >= 0) and 1 or -1
+                    end
+                end
+            end
+        end
+    end
+    return closestMdl, closestEntry, closestSide
+end
+
+local function startReverseManeuver(st, kind, targetDist, steerDir, launchSteer, minRearNeeded)
+    local rearGap = getRearClearance(st)
+    if rearGap < (minRearNeeded or 4.5) then
+        return false
+    end
+    App.RevActive = true
+    App.RevKind = kind
+    App.RevStartTime = os.clock()
+    App.RevStartPos = st.pos
+    App.RevStartFwd = st.fwd
+    App.RevTargetDist = math.min(targetDist or 6.5, math.max(rearGap - 2.2, 4.0))
+    App.RevSteer = math.clamp(steerDir, -1, 1)
+    App.RevLaunchSteer = math.clamp(launchSteer or 0, -1, 1)
+    App.RevKicked = false
+    App.RevKickUntil = 0
+    App.StuckTimer = 0
+    App.ContactTimer = 0
+    return true
+end
+
+-- 5) قراءة الأسهم النشطة ومربع الوقوف + قفل اللفات (Turn Lock)
+local function getRoute(carPos, carFwd)
+    local cam = workspace.CurrentCamera
+    local dirs = cam and cam:FindFirstChild("Directions")
+    if not dirs then return nil, nil end
+
+    local rawGuides = {}
+    local activeStopBay = nil
+    local activeStopLine = nil
+
+    for _, ch in ipairs(dirs:GetChildren()) do
+        if ch:IsA("BasePart") and ch.Position.Magnitude > 5 then
+            if ch.Name == "Stop bay" and ch.Transparency < 0.98 then
+                activeStopBay = ch
+            elseif ch.Name == "Stop line" and ch.Transparency < 0.98 then
+                activeStopLine = ch
+            elseif ch.Name == "Guide" and ch.Transparency < 0.94 then
+                local dup = false
+                for _, g in ipairs(rawGuides) do
+                    if (xz(g.pos) - xz(ch.Position)).Magnitude < 3.0 then
+                        dup = true; break
+                    end
+                end
+                if not dup then
+                    table.insert(rawGuides, {
+                        pos = ch.Position,
+                        look = xz(ch.CFrame.LookVector),
+                        trans = ch.Transparency,
+                    })
+                end
+            end
+        end
+    end
+
+    if #rawGuides == 0 and not activeStopBay then
+        return nil, nil
+    end
+
+    local chain = {}
+    if #rawGuides > 0 then
+        local used = {}
+        local bestIdx, bestScore = nil, math.huge
+        for i, g in ipairs(rawGuides) do
+            local dVec = xz(g.pos - carPos)
+            local dist = dVec.Magnitude
+            local dot = dist > 0.5 and dVec.Unit:Dot(carFwd) or 1
+            local lookAlign = g.look.Magnitude > 0.5 and g.look.Unit:Dot(carFwd) or 0
+            local penalty = (dot < -0.10) and 80 or 0
+            if lookAlign < -0.5 then penalty = penalty + 55 end
+            local score = dist + penalty + (g.trans * 22)
+            if score < bestScore then bestScore, bestIdx = score, i end
+        end
+
+        if bestIdx then
+            local cur = rawGuides[bestIdx]
+            used[bestIdx] = true
+            table.insert(chain, cur)
+
+            for _ = 1, #rawGuides - 1 do
+                local nextIdx, nextBest = nil, math.huge
+                local prevDir = cur.look.Magnitude > 0.5 and cur.look.Unit
+                    or ((#chain >= 2) and xz(chain[#chain].pos - chain[#chain - 1].pos).Unit or carFwd)
+
+                for i, g in ipairs(rawGuides) do
+                    if not used[i] then
+                        local v = xz(g.pos - cur.pos)
+                        local dist = v.Magnitude
+                        if dist > 2.5 and dist < 55 then
+                            local dot = v.Unit:Dot(prevDir)
+                            if dot > -0.20 then
+                                local sc = dist * (1.4 - dot * 0.4)
+                                if sc < nextBest then nextBest, nextIdx = sc, i end
+                            end
+                        end
+                    end
+                end
+                if not nextIdx then break end
+                used[nextIdx] = true
+                cur = rawGuides[nextIdx]
+                table.insert(chain, cur)
+            end
+        end
+    end
+
+    local bayInfo = nil
+    if activeStopBay then
+        local bayPos = activeStopBay.Position
+        local bayDir = carFwd
+        if activeStopLine and (xz(activeStopLine.Position - bayPos)).Magnitude > 1.5 then
+            bayDir = xz(activeStopLine.Position - bayPos).Unit
+        elseif #chain > 0 then
+            local lastG = chain[#chain]
+            if lastG.look.Magnitude > 0.5 then bayDir = lastG.look.Unit end
+        end
+        bayInfo = { pos = bayPos, dir = bayDir }
+    end
+
+    return chain, bayInfo
+end
+
+local function guideDirAt(chain, i, fallback)
+    local g = chain[i]
+    if g and g.look.Magnitude > 0.5 then return g.look.Unit end
+    if i < #chain then
+        local s = xz(chain[i + 1].pos - chain[i].pos)
+        if s.Magnitude > 1 then return s.Unit end
+    end
+    if i > 1 then
+        local s = xz(chain[i].pos - chain[i - 1].pos)
+        if s.Magnitude > 1 then return s.Unit end
+    end
+    return fallback
+end
+
+local function detectTurnSnapshot(chain, st, now)
+    if not chain or #chain < 3 then return nil end
+
+    local entryDir = guideDirAt(chain, 1, st.fwd)
+    local cum = (xz(chain[1].pos - st.pos)).Magnitude
+    local maxAng = 0
+    local turnStartIdx, exitIdx = nil, nil
+    local postTurnDist = 0
+
+    for i = 1, #chain do
+        if i > 1 then
+            cum = cum + (xz(chain[i].pos - chain[i - 1].pos)).Magnitude
+        end
+        if cum > 195 then break end
+
+        local dirI = guideDirAt(chain, i, entryDir)
+        local ang = math.deg(math.acos(math.clamp(entryDir:Dot(dirI), -1, 1)))
+
+        if not turnStartIdx and ang >= 20 and cum <= 115 then
+            turnStartIdx = i
+        end
+        if ang > maxAng and cum <= 155 then
+            maxAng = ang
+        end
+
+        if maxAng >= 42 then
+            if not exitIdx then
+                exitIdx = i
+                postTurnDist = 0
+            elseif i > 1 then
+                postTurnDist = postTurnDist + (xz(chain[i].pos - chain[i - 1].pos)).Magnitude
+                exitIdx = i
+                if postTurnDist >= 34 then break end
+            end
+        end
+    end
+
+    if maxAng < 42 or not turnStartIdx or not exitIdx or exitIdx < 3 then return nil end
+
+    local pts = {}
+    for i = 1, exitIdx do
+        table.insert(pts, { pos = chain[i].pos, look = guideDirAt(chain, i, entryDir), trans = 0 })
+    end
+
+    local exitDir = guideDirAt(chain, exitIdx, entryDir)
+    return {
+        points = pts,
+        exitPos = chain[exitIdx].pos,
+        exitDir = exitDir,
+        updatedAt = now,
+        lockedAt = 0,
+    }
+end
+
+local function minDistToTurnPoints(pos, turn)
+    local bestD, bestIdx = math.huge, 1
+    for i, p in ipairs(turn.points) do
+        local d = (xz(p.pos - pos)).Magnitude
+        if d < bestD then bestD, bestIdx = d, i end
+    end
+    return bestD, bestIdx
+end
+
+local function isTurnCompleted(turn, st)
+    local relExit = xz(st.pos - turn.exitPos)
+    local distExit = relExit.Magnitude
+    local alongExit = relExit:Dot(turn.exitDir)
+    local aligned = st.fwd:Dot(turn.exitDir) > 0.70
+    return (distExit < 15 and aligned) or (alongExit > 4 and distExit < 28 and aligned)
+end
+
+local function liveMatchesTurn(liveChain, turn)
+    if not liveChain or #liveChain == 0 then return false end
+    for _, g in ipairs(liveChain) do
+        if (xz(g.pos - turn.exitPos)).Magnitude < 21 then
+            if (g.look.Magnitude < 0.5) or (g.look.Unit:Dot(turn.exitDir) > 0.40) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function buildLockedTurnChain(lock, st)
+    local _, bestIdx = minDistToTurnPoints(st.pos, lock)
+    local startIdx = bestIdx
+    while startIdx < #lock.points do
+        local rel = xz(lock.points[startIdx].pos - st.pos)
+        if rel.Magnitude < 7 or rel:Dot(st.fwd) < 1.5 then
+            startIdx = startIdx + 1
+        else
+            break
+        end
+    end
+
+    local out = {}
+    for i = startIdx, #lock.points do table.insert(out, lock.points[i]) end
+    table.insert(out, { pos = lock.exitPos + lock.exitDir * 18, look = lock.exitDir, trans = 0 })
+    table.insert(out, { pos = lock.exitPos + lock.exitDir * 36, look = lock.exitDir, trans = 0 })
+    return out
+end
+
+local function resolveRouteWithTurnLock(liveChain, bayInfo, st, now)
+    if bayInfo and ((xz(bayInfo.pos - st.pos)).Magnitude < 24) then
+        clearTurnMemory()
+        return liveChain, false
+    end
+
+    if App.TurnLock then
+        local lock = App.TurnLock
+        local minD = minDistToTurnPoints(st.pos, lock)
+        if isTurnCompleted(lock, st) or (now - lock.lockedAt) > 11.5 or minD > 75 then
+            clearTurnMemory()
+            return liveChain, false
+        end
+        if liveMatchesTurn(liveChain, lock) then
+            App.TurnLock = nil
+            App.TurnSnap = lock
+            App.TurnSnap.updatedAt = now
+            return liveChain, false
+        end
+        return buildLockedTurnChain(lock, st), true
+    end
+
+    if App.TurnSnap then
+        local snap = App.TurnSnap
+        local minD = minDistToTurnPoints(st.pos, snap)
+        if isTurnCompleted(snap, st) or minD > 85 or (now - snap.updatedAt) > 9.5 then
+            App.TurnSnap = nil
+        elseif not liveMatchesTurn(liveChain, snap) and minD <= 58 then
+            App.TurnLock = snap
+            App.TurnLock.lockedAt = now
+            return buildLockedTurnChain(App.TurnLock, st), true
+        end
+    end
+
+    local freshSnap = detectTurnSnapshot(liveChain, st, now)
+    if freshSnap then
+        App.TurnSnap = freshSnap
+    elseif App.TurnSnap and liveMatchesTurn(liveChain, App.TurnSnap) then
+        App.TurnSnap.updatedAt = now
+    end
+
+    return liveChain, false
+end
+
+local function analyzePath(chain, bayInfo, st, prof, latOffset, pullOutMode, straightCapOverride)
+    local topStraight = straightCapOverride or prof.straight
+    local safeSpeed = topStraight
+    local maxBendDeg = 0
+    local straightRun = 165
+    local downhill = st.pitch < -0.042
+    local steepSlope = math.abs(st.pitch) > 0.045
+
+    if downhill then
+        safeSpeed = math.min(safeSpeed, prof.downhill)
+    end
+
+    if chain and #chain > 0 then
+        local cumDist = (xz(chain[1].pos) - xz(st.pos)).Magnitude
+        local decel = downhill and 11 or (prof.fullSend and 20 or 18)
+        local foundBend = false
+
+        for i = 1, #chain do
+            if i > 1 then
+                cumDist = cumDist + (xz(chain[i].pos) - xz(chain[i - 1].pos)).Magnitude
+            end
+            if cumDist > 175 then break end
+
+            local dy = chain[i].pos.Y - st.pos.Y
+            if cumDist > 12 then
+                local slope = dy / cumDist
+                if slope < -0.045 then
+                    downhill = true
+                    steepSlope = true
+                    decel = 11
+                    safeSpeed = math.min(safeSpeed, prof.downhill)
+                elseif math.abs(slope) > 0.055 then
+                    steepSlope = true
+                end
+            end
+
+            local ang = 0
+            if chain[i].look.Magnitude > 0.5 then
+                ang = math.max(ang, math.deg(math.acos(math.clamp(st.fwd:Dot(chain[i].look.Unit), -1, 1))))
+            end
+            if i < #chain then
+                local seg = xz(chain[i + 1].pos - chain[i].pos)
+                if seg.Magnitude > 2 then
+                    ang = math.max(ang, math.deg(math.acos(math.clamp(st.fwd:Dot(seg.Unit), -1, 1))))
+                end
+            end
+            if i > 1 and i < #chain then
+                local s1 = xz(chain[i].pos - chain[i - 1].pos)
+                local s2 = xz(chain[i + 1].pos - chain[i].pos)
+                if s1.Magnitude > 2 and s2.Magnitude > 2 then
+                    ang = math.max(ang, math.deg(math.acos(math.clamp(s1.Unit:Dot(s2.Unit), -1, 1))) * 1.35)
+                end
+            end
+
+            if ang > maxBendDeg then maxBendDeg = ang end
+            if not foundBend and ang > 18 then
+                foundBend = true
+                straightRun = cumDist
+            end
+
+            local bendThreshold = prof.fullSend and 22 or 14
+            if ang > bendThreshold then
+                local t = math.clamp((ang - bendThreshold) / 50, 0, 1)
+                local turnSpd = topStraight - (topStraight - prof.turn) * t
+                if downhill and not prof.fullSend then turnSpd = turnSpd * 0.78 end
+                local distBefore = math.max(cumDist - 16, 0)
+                local allowed = math.sqrt(turnSpd * turnSpd + 2 * decel * distBefore)
+                if allowed < safeSpeed then safeSpeed = allowed end
+            end
+        end
+        if not foundBend then straightRun = math.min(cumDist, 165) end
+    end
+
+    local target = nil
+    local cte = 0
+
+    if bayInfo then
+        local bayDist = (xz(bayInfo.pos) - xz(st.pos)).Magnitude
+        straightRun = math.min(straightRun, bayDist)
+        if bayDist < 42 or not chain or #chain == 0 then
+            local bayRight = Vector3.new(-bayInfo.dir.Z, 0, bayInfo.dir.X)
+            cte = -xz(st.pos - bayInfo.pos):Dot(bayRight)
+            local leadBack = math.clamp((bayDist - 8) * 0.35, 0, 10)
+            target = bayInfo.pos - bayInfo.dir * leadBack
+            return target, cte, safeSpeed, maxBendDeg, downhill, straightRun, steepSlope
+        end
+    end
+
+    local shift = latOffset or 0
+    if chain and #chain > 0 then
+        local a0 = chain[1]
+        local laneDir = (a0.look.Magnitude > 0.5 and a0.look.Unit)
+            or ((#chain >= 2 and xz(chain[2].pos - a0.pos).Magnitude > 1) and xz(chain[2].pos - a0.pos).Unit or st.fwd)
+        local laneRight = Vector3.new(-laneDir.Z, 0, laneDir.X)
+        local along0 = xz(st.pos - a0.pos):Dot(laneDir)
+        local projOnLane = a0.pos + laneDir * along0
+        local shiftedNow = projOnLane + laneRight * shift
+        cte = -xz(st.pos - shiftedNow):Dot(laneRight)
+
+        if pullOutMode and math.abs(shift) > 1.0 then
+            local pullLook = math.clamp(11.0 + math.max(st.speed, 0) * 0.28, 11.0, 17.0)
+            local extraOut = (shift > 0 and 2.2 or -2.2)
+            target = projOnLane + laneRight * (shift + extraOut) + laneDir * pullLook
+            return target, cte, safeSpeed, maxBendDeg, downhill, straightRun, steepSlope
+        end
+
+        local lookDist = (maxBendDeg > 30)
+            and math.clamp(11 + math.max(st.speed, 0) * 0.17, 11, 19)
+            or  math.clamp(15 + math.max(st.speed, 0) * 0.25, 15, 38)
+        if math.abs(shift) > 1.0 then
+            lookDist = math.max(lookDist, 21)
+        end
+
+        local prevPt = st.pos
+        for i = 1, #chain do
+            local pt = chain[i].pos
+            if math.abs(shift) > 0.15 then
+                local ld = chain[i].look.Magnitude > 0.5 and chain[i].look.Unit or laneDir
+                local lr = Vector3.new(-ld.Z, 0, ld.X)
+                pt = pt + lr * shift
+            end
+            local d = (xz(pt) - xz(st.pos)).Magnitude
+            if d >= lookDist then
+                local dPrev = (xz(prevPt) - xz(st.pos)).Magnitude
+                local a = math.clamp((lookDist - dPrev) / math.max(d - dPrev, 0.01), 0, 1)
+                target = prevPt:Lerp(pt, a)
+                break
+            end
+            prevPt = pt
+        end
+        if not target then
+            target = (bayInfo and bayInfo.pos) or (chain[#chain].pos + laneRight * shift)
+        end
+    end
+
+    return target, cte, safeSpeed, maxBendDeg, downhill, straightRun, steepSlope
+end
+
+-- 6) نظام فتح التلفون المباشر (PhoneController + Single Click) وقبول الطلبات (v6.2)
+local getConns  = getconnections
+local getUpvals = getupvalues or (debug and debug.getupvalues)
+
+local function isGuiTrulyVisible(inst)
+    if not inst or not inst.Parent then return false end
+    local cur = inst
+    while cur do
+        if cur:IsA("ScreenGui") then
+            return cur.Enabled
+        elseif cur:IsA("GuiObject") then
+            if not cur.Visible then return false end
+        end
+        cur = cur.Parent
+    end
+    return false
+end
+
+local function tapGuiButtonOnce(btn)
+    if not btn or not btn.Parent or not btn:IsA("GuiObject") then return false end
+    if btn.AbsoluteSize.X < 2 or btn.AbsoluteSize.Y < 2 then return false end
+    local okVIM, VIM = pcall(function() return game:GetService("VirtualInputManager") end)
+    if not okVIM or not VIM then return false end
+
+    local sg = btn:FindFirstAncestorOfClass("ScreenGui")
+    local inset = Vector2.zero
+    if sg and (not sg.IgnoreGuiInset) and sg.ScreenInsets ~= Enum.ScreenInsets.None then
+        pcall(function() inset = GuiService:GetGuiInset() end)
+    end
+
+    local cx = btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5 + inset.X
+    local cy = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5 + inset.Y
+    pcall(function()
+        VIM:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+        task.delay(0.07, function()
+            pcall(function() VIM:SendMouseButtonEvent(cx, cy, 0, false, game, 1) end)
+        end)
+    end)
+    return true
+end
+
+-- ضغطة واحدة فقط! (مستحيل تضغط Toggle مرتين في نفس اللحظة)
+local function fireSingleClick(btn, preferTap)
+    if not btn or not btn.Parent then return false end
+
+    if preferTap then
+        return tapGuiButtonOnce(btn)
+    end
+
+    if type(getConns) == "function" then
+        for _, sigName in ipairs({ "Activated", "MouseButton1Click" }) do
+            local okS, sig = pcall(function() return btn[sigName] end)
+            if okS and sig then
+                local okC, list = pcall(getConns, sig)
+                if okC and type(list) == "table" and #list > 0 then
+                    for _, c in ipairs(list) do
+                        local okF = pcall(function() c:Fire() end)
+                        if not okF and type(c.Function) == "function" then
+                            pcall(c.Function)
+                        end
+                    end
+                    return true
+                end
+            end
+        end
+    end
+
+    if type(firesignal) == "function" then
+        local ok = pcall(function() firesignal(btn.Activated) end)
+        if ok then return true end
+    end
+
+    return tapGuiButtonOnce(btn)
+end
+
+-- استخراج كائن PhoneController الحي مباشرة من الـ Upvalues (لفتح التلفون و Uber بدون Toggle)
+local function isPhoneCtrlObj(tbl)
+    if type(tbl) ~= "table" then return false end
+    local ok, res = pcall(function()
+        return type(tbl.setFocus) == "function" and type(tbl.open) == "function"
+    end)
+    return ok and res == true
+end
+
+local function scanFnForPhoneCtrl(fn, depth, seen)
+    if type(fn) ~= "function" or type(getUpvals) ~= "function" or depth > 3 or seen[fn] then return nil end
+    seen[fn] = true
+    local ok, ups = pcall(getUpvals, fn)
+    if not ok or type(ups) ~= "table" then return nil end
+    for _, v in pairs(ups) do
+        if type(v) == "table" then
+            if isPhoneCtrlObj(v) then return v end
+            local okC, sub = pcall(function() return v.controller end)
+            if okC and isPhoneCtrlObj(sub) then return sub end
+        elseif type(v) == "function" then
+            local found = scanFnForPhoneCtrl(v, depth + 1, seen)
+            if found then return found end
+        end
+    end
+    return nil
+end
+
+local function getLivePhoneController()
+    if App.LivePhoneCtrl and isPhoneCtrlObj(App.LivePhoneCtrl) then
+        return App.LivePhoneCtrl
+    end
+    if type(getConns) ~= "function" or type(getUpvals) ~= "function" then return nil end
+
+    local pgui = LP:FindFirstChildOfClass("PlayerGui")
+    if not pgui then return nil end
+    local dock = pgui:FindFirstChild("DriverDock")
+    local phone = pgui:FindFirstChild("PhoneControl")
+
+    local probes = {
+        { btn = dock and dock:FindFirstChild("OpenUber"), sig = "Activated" },
+        { btn = phone and phone:FindFirstChild("Focus"),  sig = "InputBegan" },
+    }
+    local seen = {}
+    for _, p in ipairs(probes) do
+        if p.btn then
+            local okS, sig = pcall(function() return p.btn[p.sig] end)
+            if okS and sig then
+                local okC, list = pcall(getConns, sig)
+                if okC and type(list) == "table" then
+                    for _, c in ipairs(list) do
+                        if type(c.Function) == "function" then
+                            local ctrl = scanFnForPhoneCtrl(c.Function, 0, seen)
+                            if ctrl then
+                                App.LivePhoneCtrl = ctrl
+                                return ctrl
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function parseMeters(txt)
+    if not txt or txt == "" then return nil end
+    local km = txt:match("([%d%.]+)%s*[Kk][Mm]")
+    if km and tonumber(km) then return tonumber(km) * 1000 end
+    local m = txt:match("([%d%.]+)%s*[Mm]%f[%A]")
+    if m and tonumber(m) then return tonumber(m) end
+    return nil
+end
+
+local function collectVisibleOffers(anfragen)
+    if not anfragen or not isGuiTrulyVisible(anfragen) then return {} end
+
+    local offers = {}
+    for _, ch in ipairs(anfragen:GetChildren()) do
+        if string.sub(ch.Name, 1, 5) == "Quote" and ch:IsA("GuiObject") and ch.Visible then
+            local idNum = string.sub(ch.Name, 6)
+            local takeBtn = ch:FindFirstChild("Take" .. idNum)
+            if not takeBtn then
+                for _, d in ipairs(ch:GetDescendants()) do
+                    if (d:IsA("TextButton") or d:IsA("ImageButton")) and string.sub(d.Name, 1, 4) == "Take" then
+                        takeBtn = d; break
+                    end
+                end
+            end
+
+            if takeBtn and isGuiTrulyVisible(takeBtn) then
+                local fareLbl = ch:FindFirstChild("Fare")
+                local perKmLbl = ch:FindFirstChild("PerKm")
+                local appLbl = ch:FindFirstChild("Approach")
+                local whyObj = ch:FindFirstChild("Why")
+                local lowRng = takeBtn:FindFirstChild("LowRange")
+
+                local fare = fareLbl and tonumber((fareLbl.Text or ""):match("([%d%.]+)")) or 0
+                local perKm = perKmLbl and tonumber((perKmLbl.Text or ""):match("([%d%.]+)")) or 0
+                local pickupM = appLbl and parseMeters(appLbl.Text or "") or nil
+                local rideM = nil
+
+                for _, sub in ipairs(ch:GetChildren()) do
+                    if sub:IsA("TextLabel") and sub.Name == "Label" then
+                        local t = sub.Text or ""
+                        if not string.find(t, "rider", 1, true) and not string.find(t, "Remaining", 1, true) then
+                            local parsed = parseMeters(t)
+                            if parsed then rideM = parsed; break end
+                        end
+                    end
+                end
+
+                local totalM = (pickupM or 0) + (rideM or 0)
+                if totalM <= 0 then totalM = 1000 end
+                if perKm <= 0 and fare > 0 then perKm = fare / (totalM / 1000) end
+
+                local isLowRange = (lowRng and lowRng:IsA("GuiObject") and lowRng.Visible) == true
+                local isRec = (whyObj and whyObj:IsA("GuiObject") and whyObj.Visible) == true
+
+                table.insert(offers, {
+                    id = idNum,
+                    btn = takeBtn,
+                    fare = fare,
+                    perKm = perKm,
+                    distM = totalM,
+                    pickupM = pickupM or totalM,
+                    lowRange = isLowRange,
+                    recommended = isRec,
+                })
+            end
+        end
+    end
+    return offers
+end
+
+local function selectBestOffer(offers)
+    if #offers == 0 then return nil end
+
+    local pool = {}
+    for _, o in ipairs(offers) do
+        if not o.lowRange then table.insert(pool, o) end
+    end
+    if #pool == 0 then pool = offers end
+    if #pool == 1 then return pool[1] end
+
+    local pMode = PRICE_OPTS[App.PriceIdx].id
+    local dMode = PLACE_OPTS[App.PlaceIdx].id
+
+    if pMode == "random" and dMode == "any" then
+        return pool[math.random(1, #pool)]
+    end
+
+    local minF, maxF = math.huge, -math.huge
+    local minK, maxK = math.huge, -math.huge
+    local minD, maxD = math.huge, -math.huge
+    for _, o in ipairs(pool) do
+        if o.fare < minF then minF = o.fare end
+        if o.fare > maxF then maxF = o.fare end
+        if o.perKm < minK then minK = o.perKm end
+        if o.perKm > maxK then maxK = o.perKm end
+        if o.distM < minD then minD = o.distM end
+        if o.distM > maxD then maxD = o.distM end
+    end
+
+    local function norm(v, lo, hi)
+        if hi - lo < 1e-4 then return 0.5 end
+        return math.clamp((v - lo) / (hi - lo), 0, 1)
+    end
+
+    local wPrice, wDist
+    if dMode == "any" then
+        wPrice, wDist = 1.0, 0.0
+    elseif pMode == "random" then
+        wPrice, wDist = 0.25, 0.75
+    elseif App.LastFilterTouched == "place" then
+        wPrice, wDist = 0.44, 0.56
+    else
+        wPrice, wDist = 0.56, 0.44
+    end
+
+    local best, bestScore = nil, -math.huge
+    for _, o in ipairs(pool) do
+        local fN = norm(o.fare, minF, maxF)
+        local kN = norm(o.perKm, minK, maxK)
+        local dN = norm(o.distM, minD, maxD)
+
+        local pScore = 0.5
+        if pMode == "cheapest" then
+            pScore = 1 - fN
+        elseif pMode == "medium" then
+            pScore = 1 - math.abs(fN - 0.5) * 2
+        elseif pMode == "expensive" then
+            pScore = fN
+        elseif pMode == "best" then
+            pScore = kN + (o.recommended and 0.08 or 0)
+        elseif pMode == "random" then
+            pScore = math.random()
+        end
+
+        local dScore = 0.5
+        if dMode == "nearest" then
+            dScore = 1 - dN
+        elseif dMode == "medium" then
+            dScore = 1 - math.abs(dN - 0.5) * 2
+        elseif dMode == "farthest" then
+            dScore = dN
+        end
+
+        local sc = pScore * wPrice + dScore * wDist
+        if sc > bestScore then
+            bestScore = sc
+            best = o
+        end
+    end
+    return best
+end
+
+local function isBusyWithRide(hasRoute)
+    if hasRoute then return true end
+    if App.DispatchFeed and type(App.DispatchFeed.active) == "number" and App.DispatchFeed.active > 0 then
+        return true
+    end
+    return false
+end
+
+local function getButtonCombinedText(btn)
+    local out = string.lower(btn.Name or "")
+    if btn:IsA("TextButton") and btn.Text and btn.Text ~= "" then
+        out = out .. " " .. string.lower(btn.Text)
+    end
+    for _, d in ipairs(btn:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Visible and d.Text and d.Text ~= "" then
+            out = out .. " " .. string.lower(d.Text)
+        end
+    end
+    return out
+end
+
+local function findUberActionButton(uberRoot, wantOnlineOnly)
+    if not uberRoot then return nil end
+    local badWords = { "offline", "shop", "profile", "earning", "sort", "decline", "blitzen", "sample", "backtomap", "explore", "garage" }
+    local goodWords = wantOnlineOnly
+        and { "go online", "goonline", "online", "start", "fahren", "متصل", "ابدأ" }
+        or  { "request", "anfrag", "offer", "nächste", "fahrt", "go online", "goonline", "online", "continue", "done", "next", "طلبات" }
+
+    for _, d in ipairs(uberRoot:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("ImageButton")) and isGuiTrulyVisible(d) then
+            local txt = getButtonCombinedText(d)
+            local isBad = false
+            for _, bw in ipairs(badWords) do
+                if string.find(txt, bw, 1, true) then isBad = true; break end
+            end
+            if not isBad then
+                for _, gw in ipairs(goodWords) do
+                    if string.find(txt, gw, 1, true) then
+                        return d
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function stepAutoAccept(hasRoute, now)
+    if isBusyWithRide(hasRoute) then
+        App.IdleSince = 0
+        App.OpenAttempts = 0
+        App.AcceptAttempts = 0
+        App.AutoStatusText = nil
+        return
+    end
+
+    if App.IdleSince == 0 then App.IdleSince = now end
+    if (now - App.IdleSince) < 1.1 then return end
+
+    local pgui = LP:FindFirstChildOfClass("PlayerGui")
+    if not pgui then return end
+
+    local phone = pgui:FindFirstChild("PhoneControl")
+    local isFocused = (phone and phone:GetAttribute("Focused") == true) == true
+    local activeApp = phone and tostring(phone:GetAttribute("ActiveApp") or "") or ""
+    local anfragen = phone and phone:FindFirstChild("Anfragen", true)
+    local anfragenVisible = isFocused and anfragen and isGuiTrulyVisible(anfragen)
+
+    -- 1) التلفون مش مفتوح -> افتحه مباشرة عبر PhoneController أو بضغطة واحدة فقط على OpenUber
+    if not isFocused then
+        if (now - App.LastOpenPhoneTry) > 1.6 then
+            App.LastOpenPhoneTry = now
+            local attempt = App.OpenAttempts
+            App.OpenAttempts = attempt + 1
+
+            local openedDirect = false
+            if attempt % 3 == 0 then
+                local ctrl = getLivePhoneController()
+                if ctrl then
+                    local okSet = pcall(function()
+                        ctrl:setFocus(true)
+                        if ctrl.app ~= "Uber" then
+                            ctrl:open("Uber")
+                        end
+                    end)
+                    if okSet then
+                        openedDirect = true
+                        App.AutoStatusText = "فتح Uber مباشرة"
+                    end
+                end
+            end
+
+            if not openedDirect then
+                local dock = pgui:FindFirstChild("DriverDock")
+                local openDock = dock and dock:FindFirstChild("OpenUber")
+                local useTap = (attempt % 2 == 1)
+                if openDock and isGuiTrulyVisible(openDock) then
+                    fireSingleClick(openDock, useTap)
+                    App.AutoStatusText = useTap and "لمس Uber →" or "فتح Uber →"
+                else
+                    local focusBtn = phone and phone:FindFirstChild("Focus")
+                    if focusBtn and isGuiTrulyVisible(focusBtn) then
+                        fireSingleClick(focusBtn, useTap)
+                        App.AutoStatusText = "فتح التلفون"
+                    end
+                end
+            end
+        end
+        return
+    end
+
+    -- 2) التلفون مفتوح لكن تطبيق Uber نفسه مش مفتوح
+    if activeApp ~= "Uber" then
+        if (now - App.LastOpenPhoneTry) > 1.3 then
+            App.LastOpenPhoneTry = now
+            local attempt = App.OpenAttempts
+            App.OpenAttempts = attempt + 1
+
+            local ctrl = getLivePhoneController()
+            if ctrl and attempt % 2 == 0 then
+                pcall(function() ctrl:open("Uber") end)
+                App.AutoStatusText = "فتح تطبيق Uber"
+            else
+                local openApp = phone:FindFirstChild("OpenUber", true)
+                if openApp and isGuiTrulyVisible(openApp) then
+                    fireSingleClick(openApp, attempt % 2 == 1)
+                    App.AutoStatusText = "فتح Uber"
+                else
+                    local homeBtn = phone:FindFirstChild("HomeGesture", true)
+                    if homeBtn and isGuiTrulyVisible(homeBtn) then
+                        fireSingleClick(homeBtn, attempt % 2 == 1)
+                    end
+                end
+            end
+        end
+        return
+    end
+
+    -- 3) تطبيق Uber مفتوح -> لو أوفلاين اضغط Online، أو لو قائمة الطلبات مش ظاهرة افتحها
+    local isOffline = (App.DispatchFeed ~= nil and App.DispatchFeed.online == false)
+    if (not anfragenVisible) or isOffline then
+        if (now - App.LastOpenPhoneTry) > 1.5 then
+            App.LastOpenPhoneTry = now
+            local attempt = App.OpenAttempts
+            App.OpenAttempts = attempt + 1
+
+            local uberRoot = phone:FindFirstChild("UberDriver", true) or phone:FindFirstChild("Uber", true) or phone
+            local actBtn = findUberActionButton(uberRoot, isOffline)
+            if not actBtn and isOffline then
+                actBtn = findUberActionButton(uberRoot, false)
+            end
+            if actBtn then
+                fireSingleClick(actBtn, attempt % 2 == 1)
+                App.AutoStatusText = isOffline and "تفعيل Online..." or "فتح الطلبات..."
+            else
+                App.AutoStatusText = isOffline and "انتظار Online..." or "انتظار القائمة..."
+            end
+        end
+        return
+    end
+
+    -- 4) قائمة الطلبات (Anfragen) ظاهرة وأنت Online -> اختار أفضل طلب واقبله بضغطة واحدة
+    App.OpenAttempts = 0
+    if (now - App.LastAcceptTry) > 1.7 then
+        local offers = collectVisibleOffers(anfragen)
+        if #offers > 0 then
+            local chosen = selectBestOffer(offers)
+            if chosen and chosen.btn then
+                App.LastAcceptTry = now
+                local useTap = (App.AcceptAttempts % 2 == 1)
+                App.AcceptAttempts = App.AcceptAttempts + 1
+                fireSingleClick(chosen.btn, useTap)
+                App.AutoStatusText = string.format("قبل $%.0f", chosen.fare)
+            end
+        else
+            App.AutoStatusText = "انتظار طلب..."
+        end
+    end
+end
+
+-- 7) واجهة التحكم المتكاملة
+local GUI = Instance.new("ScreenGui")
+GUI.Name = "TaxiAutoDrive_UI"
+GUI.ResetOnSpawn = false
+local okP = pcall(function() GUI.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+if not okP or not GUI.Parent then GUI.Parent = LP:WaitForChild("PlayerGui") end
+
+local CARD_W, CARD_H = 248, 214
+
+local Card = Instance.new("Frame", GUI)
+Card.Size = UDim2.new(0, CARD_W, 0, CARD_H)
+Card.Position = UDim2.new(0, 14, 0, 52)
+Card.BackgroundColor3 = Color3.fromRGB(15, 18, 26)
+Card.BackgroundTransparency = 0.05
+Card.BorderSizePixel = 0
+Instance.new("UICorner", Card).CornerRadius = UDim.new(0, 11)
+local CardStroke = Instance.new("UIStroke", Card)
+CardStroke.Color = Color3.fromRGB(62, 70, 88)
+CardStroke.Thickness = 1.4
+
+local Header = Instance.new("Frame", Card)
+Header.Size = UDim2.new(1, 0, 0, 30)
+Header.BackgroundTransparency = 1
+
+do
+    local dragging, dragStart, startPos
+    Header.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, inp.Position, Card.Position
+            inp.Changed:Connect(function()
+                if inp.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    table.insert(App.Conns, UIS.InputChanged:Connect(function(inp)
+        if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+            local d = inp.Position - dragStart
+            Card.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+end
+
+local StatusDot = Instance.new("Frame", Header)
+StatusDot.Size = UDim2.new(0, 8, 0, 8)
+StatusDot.Position = UDim2.new(0, 10, 0.5, -4)
+StatusDot.BackgroundColor3 = Color3.fromRGB(120, 130, 150)
+StatusDot.BorderSizePixel = 0
+Instance.new("UICorner", StatusDot).CornerRadius = UDim.new(1, 0)
+
+local Title = Instance.new("TextLabel", Header)
+Title.Size = UDim2.new(1, -76, 1, 0)
+Title.Position = UDim2.new(0, 23, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "UBER PRO v6.2"
+Title.TextColor3 = Color3.fromRGB(242, 246, 255)
+Title.Font = Enum.Font.GothamBlack
+Title.TextSize = 11.5
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.TextTruncate = Enum.TextTruncate.AtEnd
+
+local function mkIconBtn(xOff, txt)
+    local b = Instance.new("TextButton", Header)
+    b.Size = UDim2.new(0, 20, 0, 20)
+    b.Position = UDim2.new(1, xOff, 0.5, -10)
+    b.BackgroundColor3 = Color3.fromRGB(30, 34, 46)
+    b.Text = txt
+    b.TextColor3 = Color3.fromRGB(215, 222, 238)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 11
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    return b
+end
+
+local MinBtn   = mkIconBtn(-48, "−")
+local CloseBtn = mkIconBtn(-24, "✕")
+
+local Body = Instance.new("Frame", Card)
+Body.Size = UDim2.new(1, 0, 1, -30)
+Body.Position = UDim2.new(0, 0, 0, 30)
+Body.BackgroundTransparency = 1
+
+local Divider = Instance.new("Frame", Body)
+Divider.Size = UDim2.new(1, -16, 0, 1)
+Divider.Position = UDim2.new(0, 8, 0, 0)
+Divider.BackgroundColor3 = Color3.fromRGB(40, 46, 62)
+Divider.BorderSizePixel = 0
+
+local ToggleBtn = Instance.new("TextButton", Body)
+ToggleBtn.Size = UDim2.new(1, -16, 0, 32)
+ToggleBtn.Position = UDim2.new(0, 8, 0, 7)
+ToggleBtn.BackgroundColor3 = Color3.fromRGB(34, 165, 92)
+ToggleBtn.Text = "▶  تشغيل القيادة"
+ToggleBtn.TextColor3 = Color3.new(1, 1, 1)
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.TextSize = 13
+Instance.new("UICorner", ToggleBtn).CornerRadius = UDim.new(0, 8)
+
+local SpeedRow = Instance.new("Frame", Body)
+SpeedRow.Size = UDim2.new(1, -16, 0, 27)
+SpeedRow.Position = UDim2.new(0, 8, 0, 45)
+SpeedRow.BackgroundColor3 = Color3.fromRGB(24, 27, 38)
+SpeedRow.BorderSizePixel = 0
+Instance.new("UICorner", SpeedRow).CornerRadius = UDim.new(0, 7)
+
+local speedBtns = {}
+local function updateSpeedUI()
+    for i, b in ipairs(speedBtns) do
+        local active = (i == App.SpeedIdx)
+        b.BackgroundColor3 = active and SPEEDS[i].color or Color3.fromRGB(24, 27, 38)
+        b.TextColor3 = active and Color3.new(1, 1, 1) or Color3.fromRGB(165, 176, 198)
+    end
+end
+
+for i, sp in ipairs(SPEEDS) do
+    local b = Instance.new("TextButton", SpeedRow)
+    b.Size = UDim2.new(1 / #SPEEDS, -2, 1, -4)
+    b.Position = UDim2.new((i - 1) / #SPEEDS, 1, 0, 2)
+    b.Text = sp.name
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 9.5
+    b.BorderSizePixel = 0
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    b.MouseButton1Click:Connect(function()
+        App.SpeedIdx = i
+        updateSpeedUI()
+    end)
+    speedBtns[i] = b
+end
+updateSpeedUI()
+
+local ModeRow = Instance.new("Frame", Body)
+ModeRow.Size = UDim2.new(1, -16, 0, 27)
+ModeRow.Position = UDim2.new(0, 8, 0, 77)
+ModeRow.BackgroundColor3 = Color3.fromRGB(24, 27, 38)
+ModeRow.BorderSizePixel = 0
+Instance.new("UICorner", ModeRow).CornerRadius = UDim.new(0, 7)
+
+local WaitBtn = Instance.new("TextButton", ModeRow)
+WaitBtn.Size = UDim2.new(0.5, -3, 1, -4)
+WaitBtn.Position = UDim2.new(0, 2, 0, 2)
+WaitBtn.Text = "🚦 انتظار"
+WaitBtn.Font = Enum.Font.GothamBold
+WaitBtn.TextSize = 11
+WaitBtn.BorderSizePixel = 0
+Instance.new("UICorner", WaitBtn).CornerRadius = UDim.new(0, 6)
+
+local PassBtn = Instance.new("TextButton", ModeRow)
+PassBtn.Size = UDim2.new(0.5, -3, 1, -4)
+PassBtn.Position = UDim2.new(0.5, 1, 0, 2)
+PassBtn.Text = "⚡ تجاوز"
+PassBtn.Font = Enum.Font.GothamBold
+PassBtn.TextSize = 11
+PassBtn.BorderSizePixel = 0
+Instance.new("UICorner", PassBtn).CornerRadius = UDim.new(0, 6)
+
+local function updateModeUI()
+    local isWait = (App.TrafficMode == "wait")
+    WaitBtn.BackgroundColor3 = isWait and Color3.fromRGB(50, 118, 200) or Color3.fromRGB(24, 27, 38)
+    WaitBtn.TextColor3 = isWait and Color3.new(1, 1, 1) or Color3.fromRGB(165, 176, 198)
+    PassBtn.BackgroundColor3 = (not isWait) and Color3.fromRGB(150, 85, 220) or Color3.fromRGB(24, 27, 38)
+    PassBtn.TextColor3 = (not isWait) and Color3.new(1, 1, 1) or Color3.fromRGB(165, 176, 198)
+end
+
+WaitBtn.MouseButton1Click:Connect(function()
+    App.TrafficMode = "wait"
+    clearPass(0, 0)
+    updateModeUI()
+end)
+PassBtn.MouseButton1Click:Connect(function()
+    App.TrafficMode = "pass"
+    updateModeUI()
+end)
+updateModeUI()
+
+local Div2 = Instance.new("Frame", Body)
+Div2.Size = UDim2.new(1, -16, 0, 1)
+Div2.Position = UDim2.new(0, 8, 0, 110)
+Div2.BackgroundColor3 = Color3.fromRGB(36, 42, 58)
+Div2.BorderSizePixel = 0
+
+local AutoOrdBtn = Instance.new("TextButton", Body)
+AutoOrdBtn.Size = UDim2.new(1, -16, 0, 27)
+AutoOrdBtn.Position = UDim2.new(0, 8, 0, 117)
+AutoOrdBtn.BackgroundColor3 = Color3.fromRGB(32, 36, 50)
+AutoOrdBtn.Text = "📱 قبول تلقائي: OFF"
+AutoOrdBtn.TextColor3 = Color3.fromRGB(190, 200, 220)
+AutoOrdBtn.Font = Enum.Font.GothamBold
+AutoOrdBtn.TextSize = 11
+Instance.new("UICorner", AutoOrdBtn).CornerRadius = UDim.new(0, 7)
+
+local function updateAutoOrdUI()
+    if App.AutoAccept then
+        AutoOrdBtn.BackgroundColor3 = Color3.fromRGB(38, 152, 112)
+        AutoOrdBtn.Text = "📱 قبول تلقائي: ON"
+        AutoOrdBtn.TextColor3 = Color3.new(1, 1, 1)
+    else
+        AutoOrdBtn.BackgroundColor3 = Color3.fromRGB(32, 36, 50)
+        AutoOrdBtn.Text = "📱 قبول تلقائي: OFF"
+        AutoOrdBtn.TextColor3 = Color3.fromRGB(190, 200, 220)
+    end
+end
+AutoOrdBtn.MouseButton1Click:Connect(function()
+    App.AutoAccept = not App.AutoAccept
+    App.OpenAttempts = 0
+    App.AcceptAttempts = 0
+    App.AutoStatusText = nil
+    updateAutoOrdUI()
+end)
+
+local PriceDropBtn = Instance.new("TextButton", Body)
+PriceDropBtn.Size = UDim2.new(0.5, -10, 0, 27)
+PriceDropBtn.Position = UDim2.new(0, 8, 0, 150)
+PriceDropBtn.BackgroundColor3 = Color3.fromRGB(26, 31, 45)
+PriceDropBtn.TextColor3 = Color3.fromRGB(232, 238, 250)
+PriceDropBtn.Font = Enum.Font.GothamBold
+PriceDropBtn.TextSize = 10
+Instance.new("UICorner", PriceDropBtn).CornerRadius = UDim.new(0, 7)
+
+local PlaceDropBtn = Instance.new("TextButton", Body)
+PlaceDropBtn.Size = UDim2.new(0.5, -10, 0, 27)
+PlaceDropBtn.Position = UDim2.new(0.5, 2, 0, 150)
+PlaceDropBtn.BackgroundColor3 = Color3.fromRGB(26, 31, 45)
+PlaceDropBtn.TextColor3 = Color3.fromRGB(232, 238, 250)
+PlaceDropBtn.Font = Enum.Font.GothamBold
+PlaceDropBtn.TextSize = 10
+Instance.new("UICorner", PlaceDropBtn).CornerRadius = UDim.new(0, 7)
+
+local Popup = Instance.new("Frame", Card)
+Popup.Size = UDim2.new(1, 0, 0, 32)
+Popup.Position = UDim2.new(0, 0, 1, 6)
+Popup.BackgroundColor3 = Color3.fromRGB(18, 22, 34)
+Popup.BorderSizePixel = 0
+Popup.Visible = false
+Popup.ZIndex = 20
+Instance.new("UICorner", Popup).CornerRadius = UDim.new(0, 9)
+local PopStroke = Instance.new("UIStroke", Popup)
+PopStroke.Color = Color3.fromRGB(85, 160, 255)
+PopStroke.Thickness = 1.3
+
+local function updateFilterLabels()
+    PriceDropBtn.Text = "💰 أسعار: " .. PRICE_OPTS[App.PriceIdx].label .. " ▾"
+    PlaceDropBtn.Text = "📍 أماكن: " .. PLACE_OPTS[App.PlaceIdx].label .. " ▾"
+    PriceDropBtn.BackgroundColor3 = (App.OpenMenu == "price") and Color3.fromRGB(55, 95, 175) or Color3.fromRGB(26, 31, 45)
+    PlaceDropBtn.BackgroundColor3 = (App.OpenMenu == "place") and Color3.fromRGB(55, 95, 175) or Color3.fromRGB(26, 31, 45)
+end
+
+local function closePopup()
+    App.OpenMenu = nil
+    Popup.Visible = false
+    for _, ch in ipairs(Popup:GetChildren()) do
+        if ch:IsA("TextButton") then ch:Destroy() end
+    end
+    updateFilterLabels()
+end
+
+local function openFilterMenu(kind)
+    if App.OpenMenu == kind then
+        closePopup()
+        return
+    end
+    closePopup()
+    App.OpenMenu = kind
+
+    local opts = (kind == "price") and PRICE_OPTS or PLACE_OPTS
+    local curIdx = (kind == "price") and App.PriceIdx or App.PlaceIdx
+    local rowH = 26
+    Popup.Size = UDim2.new(1, 0, 0, #opts * rowH + 8)
+    Popup.Visible = true
+
+    for i, opt in ipairs(opts) do
+        local b = Instance.new("TextButton", Popup)
+        b.Size = UDim2.new(1, -12, 0, rowH - 3)
+        b.Position = UDim2.new(0, 6, 0, 4 + (i - 1) * rowH)
+        b.BackgroundColor3 = (i == curIdx) and Color3.fromRGB(45, 130, 220) or Color3.fromRGB(28, 33, 48)
+        b.Text = (i == curIdx and "✓  " or "") .. opt.label
+        b.TextColor3 = Color3.new(1, 1, 1)
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 11
+        b.ZIndex = 21
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+        b.MouseButton1Click:Connect(function()
+            if kind == "price" then
+                App.PriceIdx = i
+                App.LastFilterTouched = "price"
+            else
+                App.PlaceIdx = i
+                App.LastFilterTouched = "place"
+            end
+            closePopup()
+        end)
+    end
+    updateFilterLabels()
+end
+
+PriceDropBtn.MouseButton1Click:Connect(function() openFilterMenu("price") end)
+PlaceDropBtn.MouseButton1Click:Connect(function() openFilterMenu("place") end)
+updateFilterLabels()
+updateAutoOrdUI()
+
+local function setStatus(col, tag)
+    StatusDot.BackgroundColor3 = col
+    CardStroke.Color = col
+    if tag and tag ~= "" then
+        Title.Text = "UBER v6.2 • " .. tag
+    else
+        Title.Text = "UBER PRO v6.2"
+    end
+end
+
+MinBtn.MouseButton1Click:Connect(function()
+    App.Minimized = not App.Minimized
+    if App.Minimized then closePopup() end
+    Body.Visible = not App.Minimized
+    Card.Size = App.Minimized and UDim2.new(0, CARD_W, 0, 30) or UDim2.new(0, CARD_W, 0, CARD_H)
+    MinBtn.Text = App.Minimized and "+" or "−"
+end)
+
+ToggleBtn.MouseButton1Click:Connect(function()
+    App.Driving = not App.Driving
+    if App.Driving then
+        App.StuckTimer = 0
+        App.ContactTimer = 0
+        stopReverse()
+        clearTurnMemory()
+        ToggleBtn.Text = "■  إيقاف القيادة"
+        ToggleBtn.BackgroundColor3 = Color3.fromRGB(205, 52, 62)
+        setStatus(Color3.fromRGB(55, 235, 135), "تشغيل")
+    else
+        resetControls()
+        ToggleBtn.Text = "▶  تشغيل القيادة"
+        ToggleBtn.BackgroundColor3 = Color3.fromRGB(34, 165, 92)
+        setStatus(Color3.fromRGB(120, 130, 150), "")
+    end
+end)
+
+CloseBtn.MouseButton1Click:Connect(function()
+    App.Run = false
+    App.Driving = false
+    App.AutoAccept = false
+    resetControls()
+    if App.DCModule and _G.__TAXI_ORIG_DC_READ then
+        pcall(function() App.DCModule.read = _G.__TAXI_ORIG_DC_READ end)
+    end
+    for _, c in ipairs(App.Conns) do pcall(function() c:Disconnect() end) end
+    pcall(function() GUI:Destroy() end)
+end)
+
+setupHooks()
+initWorldTrackers()
+
+-- 8) حلقة القيادة الرئيسية + الفتح المباشر وقبول الطلبات
+local COL_GO   = Color3.fromRGB(55, 235, 135)
+local COL_TURN = Color3.fromRGB(0, 215, 210)
+local COL_PASS = Color3.fromRGB(175, 115, 255)
+local COL_REV  = Color3.fromRGB(65, 200, 255)
+local COL_WAIT = Color3.fromRGB(255, 200, 65)
+local COL_STOP = Color3.fromRGB(255, 80, 85)
+
+local roadWidthCache = 30
+local lastWidthCheck = 0
+
+table.insert(App.Conns, RunService.Heartbeat:Connect(function(dt)
+    if not App.Run then return end
+
+    local st = getCarState()
+    local now = os.clock()
+
+    -- أ) فتح التلفون وقبول الطلبات تلقائياً (يعمل سواء القيادة شغالة أو متوقفة)
+    if App.AutoAccept and st and (not st.rideLocked) then
+        local cCheck, bCheck = getRoute(st.pos, st.fwd)
+        local hasRoute = ((cCheck and #cCheck > 0) or bCheck ~= nil)
+        stepAutoAccept(hasRoute, now)
+        if not App.Driving and App.AutoStatusText then
+            setStatus(COL_GO, App.AutoStatusText)
+        end
+    else
+        App.IdleSince = 0
+        App.AutoStatusText = nil
+    end
+
+    if not App.Driving then return end
+
+    if not st then
+        resetControls()
+        setStatus(COL_STOP, "اركب السيارة")
+        return
+    end
+
+    updateTrafficAndPeds(st, dt)
+
+    local prevVelXZ = App.PrevVelXZ
+    local prevSpeed = App.PrevSpeed
+    App.PrevVelXZ = st.hVel
+    App.PrevSpeed = st.speed
+
+    if st.rideLocked or st.trafficHold then
+        App.StuckTimer = 0
+        App.ContactTimer = 0
+        stopReverse()
+        clearPass(0, 0)
+        if st.rideLocked then clearTurnMemory() end
+        applyControls(0, st.speed > 0.7 and 0.9 or 0, 0, dt)
+        setStatus(COL_WAIT, "انتظار الراكب")
+        return
+    end
+
+    local liveChain, bayInfo = getRoute(st.pos, st.fwd)
+    local chain, isTurnLocked = resolveRouteWithTurnLock(liveChain, bayInfo, st, now)
+
+    if (not chain or #chain == 0) and not bayInfo then
+        App.StuckTimer = 0
+        App.ContactTimer = 0
+        stopReverse()
+        clearPass(0, 0)
+        clearTurnMemory()
+        applyControls(0, st.speed > 0.8 and 0.85 or 0, 0, dt)
+        setStatus(COL_WAIT, (App.AutoAccept and (App.AutoStatusText or "بحث عن طلب")) or "لا يوجد مسار")
+        return
+    end
+
+    local bayDist = nil
+    if bayInfo then
+        local relBay = xz(bayInfo.pos - st.pos)
+        bayDist = relBay.Magnitude
+        local bayRight = Vector3.new(-bayInfo.dir.Z, 0, bayInfo.dir.X)
+        local fwdToBay = relBay:Dot(bayInfo.dir)
+        local latToBay = math.abs(relBay:Dot(bayRight))
+
+        if bayDist <= 3.6 or (fwdToBay <= 1.2 and fwdToBay >= -6.5 and latToBay <= 5.5) then
+            App.StuckTimer = 0
+            App.ContactTimer = 0
+            stopReverse()
+            clearPass(0, 0)
+            clearTurnMemory()
+            applyControls(0, st.speed > 0.6 and 0.95 or 0, 0, dt)
+            setStatus(COL_WAIT, "وصلت للنقطة")
+            return
+        end
+    end
+
+    -- ب) تنفيذ الرجوع القصير (بمسافة كافية للتجاوز وخروج مقفول)
+    if App.RevActive then
+        local elapsed = now - App.RevStartTime
+        local revBackDist = -xz(st.pos - App.RevStartPos):Dot(App.RevStartFwd)
+        local rearClear = getRearClearance(st)
+
+        if revBackDist >= App.RevTargetDist or elapsed > 2.4 or (elapsed > 0.30 and rearClear < 3.6) then
+            local wasPassRev = (App.RevKind == "pass")
+            stopReverse()
+            if wasPassRev and App.PassSide ~= 0 then
+                App.PassStage = "pullout"
+                App.PassPullOutStart = now
+                App.PassStartTime = now
+                App.PassCommitUntil = now + 4.5
+                App.CurLatOffset = App.PassSide * App.PassShift
+                App.RevLaunchSteer = App.PassSide * 0.90
+                App.RevSettleUntil = now + 0.45
+                App.RevCooldown = now + 4.5
+            else
+                App.RevSettleUntil = now + 0.35
+                App.RevCooldown = now + 4.0
+            end
+            applyControls(0.45, 0, App.RevLaunchSteer, dt)
+            setStatus(wasPassRev and COL_PASS or COL_GO, wasPassRev and "خروج للحارة" or "تحرك")
+            return
+        end
+
+        if (not App.RevKicked) and elapsed > 0.38 and st.speed > -0.6 and st.gear ~= "R" then
+            App.RevKicked = true
+            App.RevKickUntil = now + 0.12
+        end
+
+        if now < App.RevKickUntil then
+            applyControls(0, 0, App.RevSteer, dt)
+        else
+            applyControls(0, 1.0, App.RevSteer, dt)
+        end
+        setStatus(COL_REV, App.RevKind == "pass" and "رجوع للتجاوز" or "فك تعليق")
+        return
+    end
+
+    if now < App.RevSettleUntil then
+        applyControls(0.50, 0, App.RevLaunchSteer, dt)
+        setStatus(App.PassSide ~= 0 and COL_PASS or COL_GO, App.PassSide ~= 0 and "انطلاق جانبي" or "انطلاق")
+        return
+    end
+
+    local prof = SPEEDS[App.SpeedIdx]
+    local nearBay = (bayDist ~= nil and bayDist < 44)
+    local laneDir = (chain and #chain > 0 and chain[1].look.Magnitude > 0.5 and chain[1].look.Unit) or st.fwd
+    local laneRight = Vector3.new(-laneDir.Z, 0, laneDir.X)
+    local laneOrigin = st.pos
+    if chain and #chain > 0 then
+        local along0 = xz(st.pos - chain[1].pos):Dot(laneDir)
+        laneOrigin = chain[1].pos + laneDir * along0
+    end
+
+    local redDist, lightKind = scanRedLight(st)
+    local pedGap = scanPedestrians(st, chain, App.TrafficMode == "wait")
+
+    -- حساب المسار والسرعة التكيّفية للوضع الطبيعي
+    local _, _, rawSafeSpd, baseBendDeg, baseDownhill, straightRun, steepSlope = analyzePath(chain, bayInfo, st, prof, 0, false, nil)
+    local rawGapAll, rawSpdAll, rawMdlAll, rawEntryAll, nearbyCars = scanTraffic(st, chain, 0, nil)
+
+    -- حالة الانتظار المتعمد (إشارة / مشاة / زحمة / محطة) -> تمنع الرجوع الخاطئ تماماً!
+    local waitingForRed = (App.TrafficMode == "wait") and (redDist ~= nil) and (redDist < 28)
+    local waitingForPed = (pedGap ~= nil) and (pedGap < 22)
+    local waitingForCar = (rawGapAll ~= nil) and (rawGapAll < (CFG.StopGap + 14))
+    local waitingForBay = (bayDist ~= nil) and (bayDist < 12)
+    local isIntentionallyWaiting = waitingForRed or waitingForPed or waitingForCar or waitingForBay
+
+    -- ج) كشف الصدمات (في وضع التجاوز فقط — ممنوع تماماً في وضع الانتظار!)
+    local touchMdl, touchEntry, touchSide = findTouchingCar(st)
+    if App.TrafficMode == "pass" and (not waitingForPed) and now > App.RevCooldown then
+        local dv = st.hVel - prevVelXZ
+        local sideJolt = math.abs(dv:Dot(st.right))
+        local hardStopImpact = (prevSpeed - st.speed > 13.0) and (App.Input.throttle > 0.25) and (App.Input.brake < 0.15)
+        local bumped = (touchMdl ~= nil) and (hardStopImpact or sideJolt > 8.5 or math.abs(st.yawRateRight) > 2.4)
+
+        if touchMdl ~= nil and st.absSpeed < 2.0 and (not App.PassBlacklist[touchMdl] or now > App.PassBlacklist[touchMdl]) then
+            App.ContactTimer = App.ContactTimer + dt
+        else
+            App.ContactTimer = 0
+        end
+
+        if (bumped or App.ContactTimer > 0.90) and touchMdl then
+            local alreadyTried = (App.PassBlacklist[touchMdl] and now < App.PassBlacklist[touchMdl])
+            if not alreadyTried then
+                App.PassBlacklist[touchMdl] = now + 12.0
+                if not nearBay and not isTurnLocked and touchEntry then
+                    local tSpd = math.max(xz(touchEntry.vel):Dot(laneDir), 0)
+                    local side, shift = pickOpenSide(st, chain, laneOrigin, laneDir, touchEntry, 6, tSpd, prof.passCap, touchMdl)
+                    if side ~= 0 and getRearClearance(st) >= 7.5 then
+                        App.PassSide = side
+                        App.PassShift = shift
+                        App.PassTarget = touchMdl
+                        App.PassStage = "pullout"
+                        App.PassStartTime = now
+                        App.PassPullOutStart = now
+                        App.PassCommitUntil = now + 4.5
+                        App.CurLatOffset = side * shift
+                        if startReverseManeuver(st, "pass", 10.0, -side * 0.55, side * 0.90, 7.5) then
+                            return
+                        end
+                    end
+                end
+                clearPass(1.2, 12.0)
+            else
+                clearPass(1.0, 0)
+            end
+        end
+    else
+        App.ContactTimer = 0
+    end
+
+    local straightOverride = nil
+    if prof.adaptive then
+        if (now - lastWidthCheck) > 0.35 then
+            lastWidthCheck = now
+            roadWidthCache = estimateRoadWidth(st)
+        end
+        local desiredNat, natLbl
+        if roadWidthCache < 22 or nearbyCars >= 3 or (rawGapAll and rawGapAll < 38) or straightRun < 52 or baseDownhill or steepSlope or pedGap or (App.TrafficMode == "wait" and redDist) then
+            desiredNat = 54
+            natLbl = "طبيعي·هادئ"
+        elseif straightRun >= 115 and roadWidthCache >= 30 and nearbyCars == 0 and (not rawGapAll or rawGapAll > 110) and baseBendDeg < 14 then
+            desiredNat = 112
+            natLbl = "طبيعي·سريع"
+        else
+            desiredNat = 80
+            natLbl = "طبيعي·متوسط"
+        end
+        App.NaturalCap = App.NaturalCap + (desiredNat - App.NaturalCap) * math.clamp((dt or 0.016) * 2.6, 0, 1)
+        App.NaturalLabel = natLbl
+        straightOverride = App.NaturalCap
+    end
+
+    local effectiveStraight = straightOverride or prof.straight
+    local activePassTargetSpd = 0
+    local curFromLane = xz(st.pos - laneOrigin):Dot(laneRight)
+
+    -- د) إدارة التجاوز الذكي (3 مراحل مقفولة بدون رجوع للسهم قبل التجاوز)
+    if App.TrafficMode == "pass" and not nearBay and not isTurnLocked and chain and #chain > 0 then
+        if App.PassSide ~= 0 and App.PassTarget then
+            local tEntry = App.Traffic[App.PassTarget]
+            if not tEntry or not App.PassTarget.Parent then
+                clearPass(0.5, 0)
+            else
+                local relT = xz(tEntry.pos - st.pos)
+                local alongLane = relT:Dot(laneDir)
+                local clearRear = -(tEntry.halfLen + CFG.CarHalfLen + 4.0)
+                activePassTargetSpd = math.max(xz(tEntry.vel):Dot(laneDir), 0)
+                local curPassSpd = math.max(prof.passCap, math.min(effectiveStraight, activePassTargetSpd + 28))
+                local curSideProgress = curFromLane * App.PassSide
+
+                -- الانتقال من مرحلة الخروج (pullout) إلى مرحلة التجاوز (passing) فور دخول الحارة الجانبية فعلياً
+                if App.PassStage == "pullout" then
+                    if curSideProgress >= (App.PassShift - 1.7) or (now - App.PassPullOutStart) > 3.6 then
+                        App.PassStage = "passing"
+                    end
+                end
+
+                local stillBehind = alongLane > (CFG.CarHalfLen + tEntry.halfLen - 2.0)
+
+                -- إلغاء آمن فقط لو فيه خطر وشيك في الحارة الجانبية أو خلّصنا التجاوز أو مرّ وقت طويل
+                if stillBehind and isPassingLaneImminentDanger(st, laneOrigin, laneDir, App.PassSide, App.PassShift, App.PassTarget, curPassSpd) then
+                    clearPass(1.5, 10.0)
+                elseif (now - App.PassStartTime > 12.5) and (not hasCarBesideUs(st, App.PassTarget)) then
+                    clearPass(1.2, 8.0)
+                elseif baseBendDeg > 42 and (App.PassStage ~= "pullout") and stillBehind then
+                    clearPass(1.0, 6.0)
+                elseif stillBehind and now > App.PassCommitUntil and activePassTargetSpd >= (effectiveStraight - 3) then
+                    App.PassFastTimer = App.PassFastTimer + dt
+                    if App.PassFastTimer > 0.9 then
+                        clearPass(0.8, 5.0)
+                    end
+                else
+                    App.PassFastTimer = 0
+                end
+
+                -- العودة للحارة الأصلية فقط بعد تعدية العربية بالكامل وبأمان
+                if App.PassSide ~= 0 and alongLane < clearRear and not hasCarBesideUs(st, App.PassTarget) and isReturnLaneClear(st, laneOrigin, laneDir, App.PassTarget) then
+                    clearPass(0.6, 0)
+                end
+            end
+        end
+
+        -- بدء تجاوز جديد
+        if App.PassSide == 0 and now > App.PassCooldownUntil and baseBendDeg < 22 then
+            local desiredRoadSpd = math.min(rawSafeSpd, effectiveStraight)
+            local slowThreshold = math.max(desiredRoadSpd - 12, 22)
+            local closingSpd = math.max(st.speed - (rawSpdAll or 0), 0)
+            local closeTriggerRange = math.clamp(18 + closingSpd * 0.32, 18, 32)
+
+            local isSlowAndClose = rawGapAll and rawGapAll <= closeTriggerRange and (rawSpdAll < slowThreshold)
+            local isBlacklisted = rawMdlAll and App.PassBlacklist[rawMdlAll] and (now < App.PassBlacklist[rawMdlAll])
+
+            if isSlowAndClose and rawMdlAll and rawEntryAll and (not isBlacklisted) then
+                local plannedPassSpd = math.min(effectiveStraight, math.max(prof.passCap, rawSpdAll + 28))
+                local chosenSide, needShift = pickOpenSide(st, chain, laneOrigin, laneDir, rawEntryAll, rawGapAll, rawSpdAll, plannedPassSpd, rawMdlAll)
+
+                if chosenSide ~= 0 then
+                    if App.PassPendingMdl == rawMdlAll and App.PassPendingSide == chosenSide then
+                        if (now - App.PassPendingSince) >= 0.16 then
+                            local needCloseReverse = (rawGapAll < 9.5 and st.absSpeed < 6.0)
+                            if needCloseReverse then
+                                -- لو لازق في العربية، لا تبدأ التجاوز إلا لو فيه مساحة كافية للرجوع فعلياً
+                                if now > App.RevCooldown and getRearClearance(st) >= 7.5 then
+                                    App.PassSide = chosenSide
+                                    App.PassShift = needShift
+                                    App.PassTarget = rawMdlAll
+                                    App.PassStage = "pullout"
+                                    App.PassStartTime = now
+                                    App.PassPullOutStart = now
+                                    App.PassCommitUntil = now + 4.5
+                                    App.PassFastTimer = 0
+                                    App.PassPendingMdl = nil
+                                    App.PassBlacklist[rawMdlAll] = now + 12.0 -- ممنوع تكرار الرجوع لنفس العربية!
+                                    App.CurLatOffset = chosenSide * needShift
+                                    activePassTargetSpd = rawSpdAll
+                                    if startReverseManeuver(st, "pass", 10.0, -chosenSide * 0.55, chosenSide * 0.90, 7.5) then
+                                        return
+                                    end
+                                end
+                            else
+                                -- مسافة كافية بدون رجوع -> خروج سلس مباشر للحارة الجانبية
+                                App.PassSide = chosenSide
+                                App.PassShift = needShift
+                                App.PassTarget = rawMdlAll
+                                App.PassStage = (st.absSpeed < 16) and "pullout" or "passing"
+                                App.PassStartTime = now
+                                App.PassPullOutStart = now
+                                App.PassCommitUntil = now + 3.2
+                                App.PassFastTimer = 0
+                                App.PassPendingMdl = nil
+                                activePassTargetSpd = rawSpdAll
+                                if App.PassStage == "pullout" then
+                                    App.CurLatOffset = chosenSide * needShift
+                                end
+                            end
+                        end
+                    else
+                        App.PassPendingMdl = rawMdlAll
+                        App.PassPendingSide = chosenSide
+                        App.PassPendingSince = now
+                    end
+                else
+                    App.PassPendingMdl = nil
+                end
+            else
+                App.PassPendingMdl = nil
+            end
+        end
+    else
+        clearPass(0, 0)
+    end
+
+    local desiredOffset = App.PassSide * App.PassShift
+    local inPullOut = (App.PassSide ~= 0) and (App.PassStage == "pullout")
+
+    if App.PassSide ~= 0 and inPullOut then
+        App.CurLatOffset = desiredOffset
+    else
+        local maxLatStep = (App.PassSide ~= 0 and 10.5 or 7.0) * (dt or 0.016)
+        local diffLat = desiredOffset - App.CurLatOffset
+        App.CurLatOffset = App.CurLatOffset + math.clamp(diffLat, -maxLatStep, maxLatStep)
+    end
+
+    local target, cte, safeSpeed, maxBendDeg, downhill = analyzePath(chain, bayInfo, st, prof, App.CurLatOffset, inPullOut, straightOverride)
+    if not target then
+        applyControls(0, st.speed > 0.8 and 0.85 or 0, 0, dt)
+        setStatus(COL_WAIT, "بانتظار المسار")
+        return
+    end
+
+    local obsGap, obsSpd, obsMdl, obsEntry = scanTraffic(st, chain, App.CurLatOffset, App.PassTarget)
+
+    local toTgt = xz(target - st.pos)
+    local aimAngle = 0
+    if toTgt.Magnitude > 0.5 then
+        local dir = toTgt.Unit
+        aimAngle = math.atan2(dir:Dot(st.right), dir:Dot(st.fwd))
+    end
+
+    local steer
+    if inPullOut then
+        -- توجيه قوي ومقفول ناحية الحارة الجانبية حتى تخرج السيارة بالكامل بدون ما ترجع للسهم
+        local sideNeed = (desiredOffset - curFromLane)
+        local pullBase = math.clamp(((aimAngle) / math.rad(22)) - (st.yawRateRight * 0.18), -1, 1)
+        if math.abs(sideNeed) > 2.2 then
+            local minPush = App.PassSide * math.clamp(math.abs(sideNeed) / 5.5, 0.55, 0.92)
+            if (App.PassSide > 0 and pullBase < minPush) or (App.PassSide < 0 and pullBase > minPush) then
+                pullBase = minPush
+            end
+        end
+        steer = math.clamp(pullBase, -1, 1)
+    else
+        local cteGain = (App.PassSide ~= 0) and 0.86 or 0.82
+        local cteAngle = math.clamp(math.atan2(cte * cteGain, math.max(st.speed, 16)), -0.28, 0.28)
+        local rawSteer = ((aimAngle + cteAngle) / math.rad(36)) - (st.yawRateRight * 0.34)
+        local highSpdT = math.clamp((st.speed - 38) / 85, 0, 1)
+        local maxSteerAllowed = 1.0 - (highSpdT * 0.52)
+        if math.deg(math.abs(aimAngle)) > 32 or isTurnLocked then
+            maxSteerAllowed = math.max(maxSteerAllowed, 0.84)
+        end
+        steer = math.clamp(rawSteer, -maxSteerAllowed, maxSteerAllowed)
+    end
+
+    -- هـ) وقوف المشاة
+    if pedGap and pedGap <= 9.5 then
+        App.StuckTimer = 0
+        applyControls(0, st.speed > 0.6 and 1 or 0, steer * 0.2, dt)
+        setStatus(COL_STOP, "عبور مشاة")
+        return
+    end
+
+    -- و) وقوف الإشارة الحمراء والصفراء (في وضع الانتظار - بدون أي رجوع!)
+    if App.TrafficMode == "wait" and redDist and (redDist <= 8.5 or (redDist <= 15.0 and st.speed < 3.0)) then
+        App.StuckTimer = 0
+        applyControls(0, st.speed > 0.6 and 1 or 0, steer * 0.15, dt)
+        setStatus(COL_STOP, lightKind == "amber" and "إشارة صفراء" or "إشارة حمراء")
+        return
+    end
+
+    -- ز) الوقوف خلف الزحمة
+    local stopLimit = (App.PassSide ~= 0) and 6.8 or CFG.StopGap
+    if obsGap and (obsGap <= stopLimit or (App.TrafficMode == "wait" and obsGap <= (CFG.StopGap + 4.0) and obsSpd < 2.5 and st.speed < 3.0)) then
+        App.StuckTimer = 0
+        -- في وضع الانتظار: انتظر مكانك بهدوء ولا تحاول ترجع أو تعدي أبداً!
+        if App.TrafficMode == "wait" then
+            applyControls(0, st.speed > 0.7 and 1 or 0, steer * 0.15, dt)
+            setStatus(COL_STOP, "انتظار الزحمة")
+            return
+        end
+
+        -- في وضع التجاوز: لو فيه عربية تانية سدت الحارة الجانبية، الغي التجاوز مع Blacklist وانتظر
+        if App.PassSide ~= 0 and obsMdl ~= App.PassTarget then
+            clearPass(1.5, 10.0)
+        end
+
+        applyControls(0, st.speed > 0.7 and 1 or 0, steer * 0.2, dt)
+        setStatus(COL_STOP, "انتظار فرصة تجاوز")
+        return
+    end
+
+    -- ح) كشف التعليق الحقيقي في حيطة/عمود فقط (ممنوع تماماً أثناء انتظار إشارة أو زحمة أو مشاة!)
+    if (not isIntentionallyWaiting) and (not touchMdl) and st.absSpeed < 1.2 and App.Input.throttle >= 0.35 then
+        local wallHit = isStaticWallAhead(st, 9.5)
+        App.StuckTimer = App.StuckTimer + dt
+        local stuckNeed = wallHit and 1.6 or 3.8
+        if App.StuckTimer > stuckNeed and now > App.RevCooldown then
+            local revSteer = (aimAngle >= 0) and -0.72 or 0.72
+            if startReverseManeuver(st, "stuck", 6.0, revSteer, -revSteer, 5.0) then
+                if App.PassSide == 0 then clearPass(0.5, 0) end
+                return
+            end
+            App.StuckTimer = 0
+        end
+    else
+        App.StuckTimer = 0
+    end
+
+    -- ط) حساب السرعة النهائية
+    local targetSpeed = safeSpeed
+
+    if App.PassSide ~= 0 or math.abs(App.CurLatOffset) > 1.2 then
+        local dynPassCap = math.max(prof.passCap, math.min(effectiveStraight, activePassTargetSpd + 28))
+        targetSpeed = math.min(targetSpeed, inPullOut and math.clamp(activePassTargetSpd + 14, 20, 28) or dynPassCap)
+    end
+
+    local absAimDeg = math.deg(math.abs(aimAngle))
+    local steerSlowStart = prof.fullSend and 20 or 14
+    if absAimDeg > steerSlowStart + 16 then
+        targetSpeed = math.min(targetSpeed, prof.turn)
+    elseif absAimDeg > steerSlowStart then
+        local f = (absAimDeg - steerSlowStart) / 16
+        targetSpeed = math.min(targetSpeed, effectiveStraight - (effectiveStraight - prof.turn) * f)
+    end
+
+    if pedGap and pedGap < 55 then
+        local remP = math.max(pedGap - 9.0, 0)
+        local pedSpd = math.sqrt(math.max(0, 2 * prof.brakeDecel * remP))
+        targetSpeed = math.min(targetSpeed, pedSpd)
+    end
+
+    if App.TrafficMode == "wait" and redDist and redDist < 85 then
+        local remR = math.max(redDist - 6.0, 0)
+        local redSpd = math.sqrt(math.max(0, 2 * prof.brakeDecel * remR))
+        targetSpeed = math.min(targetSpeed, redSpd)
+    end
+
+    if obsGap and obsGap < CFG.TrafficRange then
+        local gapPad = (App.PassSide ~= 0) and 8.0 or (CFG.StopGap + 1.5)
+        local rem = math.max(obsGap - gapPad, 0)
+        local safeFollow = math.sqrt(math.max(0, (obsSpd * obsSpd) + 2 * prof.brakeDecel * rem))
+        if safeFollow < targetSpeed then
+            targetSpeed = safeFollow
+        end
+    end
+
+    if bayDist and bayDist < 90 then
+        local appSpd = math.sqrt(math.max(0, 2 * 14 * math.max(bayDist - 2.0, 0))) + 4.5
+        targetSpeed = math.min(targetSpeed, appSpd)
+    end
+
+    local throttle, brake = 0, 0
+    if prof.fullSend and App.PassSide == 0 and math.abs(App.CurLatOffset) < 1.2 and st.speed < targetSpeed - 1.0 and (not bayDist or bayDist > 70) and (not obsGap or obsGap > 55) then
+        throttle = 1
+    elseif st.speed < targetSpeed - 1.5 then
+        throttle = math.clamp((targetSpeed - st.speed) / prof.accelDiv, 0.34, 1)
+    elseif st.speed > targetSpeed + (downhill and 1.8 or 3.5) then
+        if st.speed > 0.9 then
+            brake = math.clamp((st.speed - targetSpeed) / 14, 0.25, 1)
+        end
+    end
+
+    applyControls(throttle, brake, steer, dt)
+
+    if isTurnLocked then
+        setStatus(COL_TURN, "قفل لفة")
+    elseif App.PassSide ~= 0 then
+        setStatus(COL_PASS, inPullOut and "خروج للتجاوز" or "تجاوز")
+    elseif App.TrafficMode == "wait" and redDist and redDist < 40 then
+        setStatus(COL_WAIT, "تهدئة للإشارة")
+    elseif pedGap and pedGap < 35 then
+        setStatus(COL_WAIT, "تهدئة للمشاة")
+    elseif obsGap and obsGap < 70 then
+        setStatus(COL_WAIT, prof.adaptive and App.NaturalLabel or "متابعة")
+    else
+        setStatus(COL_GO, prof.adaptive and App.NaturalLabel or prof.name)
+    end
+end))
